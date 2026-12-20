@@ -145,11 +145,29 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         thermal.start()
         view.onResume()
         applyCamera()
-        post { s -> s.openWindows().forEach { w -> shell.call { it.setSurface(w.displayId, w.surface) } } }
+        post { s ->
+            s.openWindows().forEach { w ->
+                if (w.isBrowser) {
+                    w.browser?.setSurface(w.surface)
+                    w.browser?.resume()
+                } else {
+                    shell.call { it.setSurface(w.displayId, w.surface) }
+                }
+            }
+        }
     }
 
     override fun onStop() {
-        post { s -> s.openWindows().forEach { w -> shell.call { it.setSurface(w.displayId, null) } } }
+        post { s ->
+            s.openWindows().forEach { w ->
+                if (w.isBrowser) {
+                    w.browser?.pause()
+                    w.browser?.setSurface(null)
+                } else {
+                    shell.call { it.setSurface(w.displayId, null) }
+                }
+            }
+        }
         view.queueEvent(::stopDemo)
         camera.configure(false)
         head.stop()
@@ -260,6 +278,19 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     // ---------------------------------------------------------------- Scene.Host
 
     override fun openWindow(window: AppWindow) {
+        if (window.isBrowser) {
+            window.browser = BrowserBackend(
+                activity = this,
+                surface = window.surface,
+                width = window.pixelW,
+                height = window.pixelH,
+                dpi = AppWindow.DPI,
+                initialUrl = prefs.browserStartUrl,
+            ) { label, _ ->
+                post { it.updateBrowserLabel(window, label) }
+            }
+            return
+        }
         val w = window.pixelW
         val h = window.pixelH
         io.execute {
@@ -284,6 +315,11 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     }
 
     override fun closeWindow(window: AppWindow) {
+        if (window.isBrowser) {
+            window.browser?.destroy()
+            window.browser = null
+            return
+        }
         if (window.displayId >= 0) runCatching { io.execute { shell.call { it.releaseDisplay(window.displayId) } } }
     }
 
@@ -293,7 +329,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         view.queueEvent { open.complete(s.openWindows()) }
         val windows = runCatching { open.get(500, TimeUnit.MILLISECONDS) }.getOrNull() ?: return
         for (w in windows) {
-            if (w.displayId < 0) continue
+            if (w.isBrowser || w.displayId < 0) continue
             when (shell.call { it.hasContent(w.displayId) }) {
                 1 -> w.hadContent = true
                 -1 -> w.hadContent = true

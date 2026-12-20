@@ -20,6 +20,7 @@ class AppEntry(
     /** Two layers: the front layer lifts forward when gazed at. */
     val back: Bitmap,
     val front: Bitmap,
+    val isBuiltInBrowser: Boolean = false,
 ) {
     var backTex = 0
     var frontTex = 0
@@ -27,15 +28,51 @@ class AppEntry(
 
 object AppRepository {
     private const val SIZE = 168
+    const val BROWSER_COMPONENT = "vision.internal/browser"
     private val LANDSCAPE = setOf(
         ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE, ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
         ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE, ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE,
     )
 
+    private fun builtInBrowser(): AppEntry {
+        val back = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
+        val bc = Canvas(back)
+        val grad = android.graphics.LinearGradient(
+            0f, 0f, SIZE.toFloat(), SIZE.toFloat(),
+            0xFF2B6CB0.toInt(), 0xFF0F172A.toInt(), android.graphics.Shader.TileMode.CLAMP,
+        )
+        bc.drawRect(0f, 0f, SIZE.toFloat(), SIZE.toFloat(), android.graphics.Paint().apply { shader = grad })
+
+        val front = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
+        val fc = Canvas(front)
+        val stroke = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = 7f
+        }
+        val cx = SIZE / 2f
+        val cy = SIZE / 2f
+        val r = SIZE * 0.27f
+        fc.drawCircle(cx, cy, r, stroke)
+        fc.drawOval(cx - r * 0.45f, cy - r, cx + r * 0.45f, cy + r, stroke)
+        fc.drawLine(cx - r, cy, cx + r, cy, stroke)
+        fc.drawLine(cx - r * 0.85f, cy - r * 0.45f, cx + r * 0.85f, cy - r * 0.45f, stroke)
+        fc.drawLine(cx - r * 0.85f, cy + r * 0.45f, cx + r * 0.85f, cy + r * 0.45f, stroke)
+
+        return AppEntry(
+            label = "Browser (No Shizuku)",
+            component = BROWSER_COMPONENT,
+            landscape = true,
+            back = back,
+            front = front,
+            isBuiltInBrowser = true,
+        )
+    }
+
     fun load(context: Context): List<AppEntry> {
         val launcher = context.getSystemService(LauncherApps::class.java)
         val collator = Collator.getInstance(Locale.getDefault())
-        return launcher.getActivityList(null, Process.myUserHandle())
+        val installed = launcher.getActivityList(null, Process.myUserHandle())
             .filter { it.componentName.packageName != context.packageName }
             .map { info ->
                 val (back, front) = layers(info.getIcon(0) ?: context.packageManager.defaultActivityIcon)
@@ -45,6 +82,7 @@ object AppRepository {
                 )
             }
             .sortedWith { a, b -> collator.compare(a.label, b.label) }
+        return listOf(builtInBrowser()) + installed
     }
 
     private fun layers(icon: Drawable): Pair<Bitmap, Bitmap> {

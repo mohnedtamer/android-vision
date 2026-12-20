@@ -7,20 +7,28 @@ import android.view.Surface
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.hypot
 
-/** A virtual display plus its 3D window. Texture work happens on the GL thread. */
-class AppWindow(val app: AppEntry, startWide: Boolean, private val shell: ShellClient) {
+/** A virtual display (Shizuku app OR built-in WebView browser) plus its 3D window. */
+class AppWindow(
+    val app: AppEntry,
+    startWide: Boolean,
+    private val shell: ShellClient,
+    val isBrowser: Boolean = false,
+) {
     val panel = Panel(dist = 2f, free = true)
     val tex = Gl.externalTexture()
     val texMatrix = FloatArray(16)
     private val texture = SurfaceTexture(tex)
     val surface = Surface(texture)
     private val frameReady = AtomicBoolean()
+    private var lastFrameUpload = 0L
 
+    @Volatile var browser: BrowserBackend? = null
+    @Volatile var browserLabel = "Home"
     @Volatile var displayId = -1
     @Volatile var closed = false
     val launchedAt = SystemClock.uptimeMillis()
-    var hadContent = false
-    var hasFrame = false
+    var hadContent = isBrowser
+    var hasFrame = isBrowser
         private set
     var size = 1f
     var movedByUser = false
@@ -47,7 +55,8 @@ class AppWindow(val app: AppEntry, startWide: Boolean, private val shell: ShellC
         pixelW = w
         pixelH = h
         texture.setDefaultBufferSize(pixelW, pixelH)
-        shell.call { it.resizeDisplay(displayId, pixelW, pixelH, DPI) }
+        if (isBrowser) browser?.resize(pixelW, pixelH)
+        else shell.call { it.resizeDisplay(displayId, pixelW, pixelH, DPI) }
     }
 
     /** Closest size within limits (meters). */
@@ -67,6 +76,18 @@ class AppWindow(val app: AppEntry, startWide: Boolean, private val shell: ShellC
     }
 
     fun updateTexture() {
+        if (isBrowser) {
+            // Cap WebView texture upload to ~30 fps to keep Kirin 970 / Mali-G72 MP12 cool and smooth.
+            val now = SystemClock.uptimeMillis()
+            if (now - lastFrameUpload < 33L) return
+            if (frameReady.getAndSet(false)) {
+                texture.updateTexImage()
+                texture.getTransformMatrix(texMatrix)
+                hasFrame = true
+                lastFrameUpload = now
+            }
+            return
+        }
         if (frameReady.getAndSet(false)) {
             texture.updateTexImage()
             texture.getTransformMatrix(texMatrix)
@@ -81,7 +102,8 @@ class AppWindow(val app: AppEntry, startWide: Boolean, private val shell: ShellC
         lastFlip = now
         pixelW = pixelH.also { pixelH = pixelW }
         texture.setDefaultBufferSize(pixelW, pixelH)
-        shell.call { it.resizeDisplay(displayId, pixelW, pixelH, DPI) }
+        if (isBrowser) browser?.resize(pixelW, pixelH)
+        else shell.call { it.resizeDisplay(displayId, pixelW, pixelH, DPI) }
         return true
     }
 
@@ -114,14 +136,25 @@ class AppWindow(val app: AppEntry, startWide: Boolean, private val shell: ShellC
     fun touchUp() = if (dragging) send(MotionEvent.ACTION_UP, lastX, lastY) else send(MotionEvent.ACTION_UP, startX, startY)
 
     private fun send(action: Int, x: Float, y: Float) {
-        shell.call { it.touch(displayId, action, x.coerceIn(0f, pixelW - 1f), y.coerceIn(0f, pixelH - 1f), downTime) }
+        val cx = x.coerceIn(0f, pixelW - 1f)
+        val cy = y.coerceIn(0f, pixelH - 1f)
+        if (isBrowser) browser?.touch(action, cx, cy, downTime)
+        else shell.call { it.touch(displayId, action, cx, cy, downTime) }
     }
 
     fun scroll(u: Float, v: Float, h: Float, amount: Float) {
-        shell.call { it.scroll(displayId, u * pixelW, v * pixelH, h, amount) }
+        if (isBrowser) browser?.scroll(h, amount)
+        else shell.call { it.scroll(displayId, u * pixelW, v * pixelH, h, amount) }
+    }
+
+    fun key(action: Int, keyCode: Int, metaState: Int) {
+        if (isBrowser) browser?.dispatchKey(action, keyCode, metaState)
+        else shell.call { it.key(displayId, action, keyCode, metaState) }
     }
 
     fun releaseTexture() {
+        browser?.destroy()
+        browser = null
         surface.release()
         texture.release()
         Gl.delete(tex)

@@ -16,6 +16,7 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
@@ -31,6 +32,7 @@ import rikka.shizuku.Shizuku
 class StartActivity : ComponentActivity() {
     private lateinit var prefs: Prefs
     private lateinit var list: LinearLayout
+    private var urlInput: EditText? = null
 
     private var pendingStereo = true
     private val camPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -99,8 +101,51 @@ class StartActivity : ComponentActivity() {
         })
 
         card {
+            addView(label("Built-in Browser (No Shizuku)", 18f, 650))
+            addView(label("Browse websites and watch YouTube right inside VR without Shizuku or ADB. Leave blank for the quick-bookmark grid.", 14f, 400, 0.8f).apply {
+                setPadding(0, dp(6), 0, dp(8))
+            })
+            val urlBox = EditText(this@StartActivity).apply {
+                hint = "Home grid (or e.g. youtube.com)"
+                setText(prefs.browserStartUrl)
+                setTextColor(Color.WHITE)
+                setHintTextColor(0x99FFFFFF.toInt())
+                textSize = 15f
+                isSingleLine = true
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(14).toFloat()
+                    setColor(0x22FFFFFF)
+                    setStroke(dp(1), 0x33FFFFFF)
+                }
+                setOnFocusChangeListener { _, _ -> prefs.browserStartUrl = text.toString() }
+            }
+            urlInput = urlBox
+            addView(urlBox, params(bottom = 8))
+            val quickRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            for ((name, url) in listOf("Home" to "", "YouTube" to "https://m.youtube.com", "Google" to "https://www.google.com", "Wiki" to "https://en.wikipedia.org")) {
+                val chip = label(name, 13f, 600).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(12).toFloat()
+                        setColor(0x334DA3FF)
+                    }
+                    isClickable = true
+                    setOnClickListener {
+                        prefs.browserStartUrl = url
+                        urlBox.setText(url)
+                        Toast.makeText(this@StartActivity, "Start URL: $name", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                quickRow.addView(chip, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
+            }
+            addView(quickRow, params(top = 2))
+        }
+
+        card {
             val state = ShellClient.state(this@StartActivity)
-            addView(label("App windows (Shizuku)", 18f, 650))
+            addView(label("Other Android apps (Shizuku — optional)", 18f, 650))
             val (message, action) = when (state) {
                 ShellClient.State.NOT_INSTALLED -> "Opening apps inside VR requires Shizuku (no root needed)." to "Install Shizuku"
                 ShellClient.State.NOT_RUNNING -> "Shizuku is installed but not running. On EMUI 12 / Android 10, start it via USB adb: adb shell sh /sdcard/Android/data/moe.shizuku.privileged.api/start.sh" to "Open Shizuku"
@@ -142,7 +187,7 @@ class StartActivity : ComponentActivity() {
             addView(label(
                 "• Left Stick / Head Gaze: Aim cursor\n" +
                     "• A / Vol Up / Left Click: Click & hold-drag\n" +
-                    "• B: Back (exit on Home)\n" +
+                    "• B: Back in browser/app or dismiss menu (never exits VR)\n" +
                     "• X or LB+RB: Quick-toggle Camera ON/OFF\n" +
                     "• Y / Start: Toggle Home / Apps\n" +
                     "• Select / L3 / R3: Recenter view\n" +
@@ -176,6 +221,7 @@ class StartActivity : ComponentActivity() {
     }
 
     private fun enter(stereo: Boolean) {
+        urlInput?.let { prefs.browserStartUrl = it.text.toString() }
         if (prefs.environment == Environment.CAMERA && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             pendingStereo = stereo
             camPermission.launch(Manifest.permission.CAMERA)

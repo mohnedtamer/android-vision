@@ -37,6 +37,11 @@ class Prefs(context: Context) {
     /** Vertical optical center offset (mm) for aligning the Mate 10 inside the passive holder. */
     var verticalOffsetMm by int("verticalOffsetMm", 0, -12..12)
 
+    /** Built-in WebView browser start URL (empty or "home" shows the VR bookmark grid). */
+    var browserStartUrl: String
+        get() = store.getString("browserStartUrl", "") ?: ""
+        set(value) { store.edit().putString("browserStartUrl", value.trim()).apply() }
+
     fun applyLensPreset(preset: Int) {
         lensPreset = preset
         when (preset) {

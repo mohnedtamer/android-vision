@@ -12,7 +12,7 @@ import kotlin.math.ceil
 
 class Tex(val id: Int, val width: Int, val height: Int)
 
-enum class Glyph { APPS, ENVIRONMENT, SETTINGS, EXIT, CLOSE, BACK, ROTATE, MINUS, PLUS, NEAR, FAR, CORNER, CINEMA, ARRANGE, RECENTER, IMMERSE }
+enum class Glyph { APPS, ENVIRONMENT, SETTINGS, EXIT, CLOSE, BACK, FORWARD, HOME, ROTATE, MINUS, PLUS, NEAR, FAR, CORNER, CINEMA, ARRANGE, RECENTER, IMMERSE }
 
 /** Renders text and icons into textures; the same text is never rendered twice. */
 class TextPainter(context: Context) {
@@ -71,6 +71,11 @@ class TextPainter(context: Context) {
             }
             Glyph.CLOSE -> { c.drawLine(30f, 30f, 66f, 66f, line); c.drawLine(66f, 30f, 30f, 66f, line) }
             Glyph.BACK -> c.drawPath(Path().apply { moveTo(56f, 26f); lineTo(34f, 48f); lineTo(56f, 70f) }, line)
+            Glyph.FORWARD -> c.drawPath(Path().apply { moveTo(40f, 26f); lineTo(62f, 48f); lineTo(40f, 70f) }, line)
+            Glyph.HOME -> {
+                c.drawPath(Path().apply { moveTo(20f, 48f); lineTo(48f, 22f); lineTo(76f, 48f) }, line)
+                c.drawPath(Path().apply { moveTo(28f, 46f); lineTo(28f, 74f); lineTo(68f, 74f); lineTo(68f, 46f) }, line)
+            }
             Glyph.ROTATE -> {
                 c.drawArc(24f, 24f, 72f, 72f, -50f, 290f, false, line)
                 c.drawPath(Path().apply { moveTo(64f, 14f); lineTo(64f, 31f); lineTo(81f, 31f) }, line)

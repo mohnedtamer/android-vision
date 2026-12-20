@@ -455,12 +455,12 @@ class Scene(
             setHome(false)
             return
         }
-        if (shell.service == null) {
+        if (!app.isBuiltInBrowser && shell.service == null) {
             if (ShellClient.isReady()) {
                 waiting = app
                 host.reconnect()
                 toast("Connecting for ${app.label}; it will open when ready")
-            } else toast("Shizuku is off. Complete the steps on the start screen")
+            } else toast("Shizuku is off. Use Browser (No Shizuku) or start Shizuku")
             return
         }
         val cap = prefs.maxWindows.coerceIn(1, MAX_WINDOWS)
@@ -468,7 +468,7 @@ class Scene(
             toast("Max $cap window${if (cap == 1) "" else "s"} open. Close one or raise limit in Settings")
             return
         }
-        val window = AppWindow(app, app.landscape, shell)
+        val window = AppWindow(app, app.landscape || app.isBuiltInBrowser, shell, isBrowser = app.isBuiltInBrowser)
         windows.add(window)
         buildWindow(window)
         arrange()
@@ -505,6 +505,44 @@ class Scene(
         p.add(Element(0f, 0.04f, 0.22f, 0.22f, Shaders.IMAGE).apply { radius = 0.11f; tex = win.app.backTex; front = win.app.frontTex })
         label(p, win.app.label, 0f, -0.14f, 0.045f, 600, 12f)
         p.add(Element(0f, 0f, w, h, Shaders.IMAGE).apply { radius = 0.055f; tex = win.tex; window = win; alpha = 0f; z = 0.001f })
+
+        // Compact floating top bar for built-in WebView browser (no Shizuku needed).
+        if (win.isBrowser) {
+            val ty = h / 2 + 0.135f
+            val barW = maxOf(w, 1.48f)
+            p.add(Element(0f, ty, barW, 0.135f, Shaders.GLASS).apply { radius = 0.0675f; color = floatArrayOf(0f, 0f, 0f, 0.18f) })
+            val left = -barW / 2 + 0.09f
+            button(p, Glyph.BACK, left, ty, 0.105f, glass = true) { win.browser?.goBack() }
+            button(p, Glyph.FORWARD, left + 0.115f, ty, 0.105f, glass = true) { win.browser?.goForward() }
+            button(p, Glyph.ROTATE, left + 0.23f, ty, 0.105f, glass = true) { win.browser?.reload() }
+            button(p, Glyph.HOME, left + 0.345f, ty, 0.105f, glass = true) { win.browser?.loadHome() }
+
+            // Current site / home pill
+            val urlX = left + 0.62f
+            p.add(Element(urlX, ty, 0.38f, 0.088f, Shaders.SOLID).apply {
+                radius = 0.044f
+                color = floatArrayOf(1f, 1f, 1f, 0.14f)
+                onClick = { win.browser?.loadHome() }
+            })
+            label(p, win.browserLabel, urlX, ty, 0.036f, 600, maxEm = 9f).z = 0.006f
+
+            // Quick bookmark pills
+            val right = barW / 2 - 0.11f
+            for ((idx, pair) in listOf(
+                "Wiki" to "https://en.wikipedia.org",
+                "YT" to "https://m.youtube.com",
+                "Google" to "https://www.google.com",
+            ).withIndex()) {
+                val px = right - idx * 0.165f
+                p.add(Element(px, ty, 0.145f, 0.086f, Shaders.SOLID).apply {
+                    radius = 0.043f
+                    color = floatArrayOf(0.24f, 0.56f, 0.96f, 0.30f)
+                    hitPad = 0.01f
+                    onClick = { win.browser?.loadUrl(pair.second) }
+                })
+                label(p, pair.first, px, ty, 0.033f, 650).z = 0.006f
+            }
+        }
 
         val y = -h / 2 - 0.15f
         button(p, Glyph.NEAR, 0.475f, y, 0.115f, glass = true) { push(win, 1 / 1.4f) }
@@ -661,7 +699,17 @@ class Scene(
         if (win.flip(false)) buildWindow(win)
     }
 
+    fun updateBrowserLabel(win: AppWindow, label: String) {
+        if (win.closed || win.browserLabel == label) return
+        win.browserLabel = label
+        buildWindow(win)
+    }
+
     private fun back(win: AppWindow) {
+        if (win.isBrowser) {
+            win.browser?.goBack()
+            return
+        }
         for (action in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
             shell.call { it.key(win.displayId, action, KeyEvent.KEYCODE_BACK, 0) }
     }
@@ -680,9 +728,22 @@ class Scene(
         }
     }
 
+    /** B button NEVER exits VR on a single press: goes back in browser/app, or dismisses Home menu. */
     fun onBack() {
         val win = focused
-        if (!homeVisible && win != null) back(win) else host.exit()
+        if (!homeVisible && win != null) {
+            if (win.isBrowser) {
+                if (win.browser?.goBack() != true) setHome(true)
+            } else {
+                back(win)
+            }
+            return
+        }
+        if (windows.isNotEmpty()) {
+            setHome(false)
+        } else {
+            toast("Select the Exit icon on the left to leave VR")
+        }
     }
 
     fun onHome() {
@@ -692,7 +753,7 @@ class Scene(
     fun onKey(action: Int, code: Int, meta: Int): Boolean {
         val win = focused ?: return false
         if (homeVisible) return false
-        shell.call { it.key(win.displayId, action, code, meta) }
+        win.key(action, code, meta)
         return true
     }
 
