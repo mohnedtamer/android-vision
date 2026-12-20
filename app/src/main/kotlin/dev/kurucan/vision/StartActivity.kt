@@ -232,7 +232,7 @@ class StartActivity : ComponentActivity() {
 
     private fun launch(stereo: Boolean) {
         prefs.stereo = stereo
-        startActivity(Intent(this, VrActivity::class.java))
+        startActivity(Intent(this, VrActivity::class.java).putExtra("stereo", stereo))
     }
 
     private fun resolve(state: ShellClient.State) {

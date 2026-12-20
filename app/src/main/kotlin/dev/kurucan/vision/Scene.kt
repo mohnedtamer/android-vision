@@ -57,7 +57,8 @@ class Scene(
     private var immersion = 0
     private var toastText = ""
     private var toastUntil = 0L
-    private var apps: List<AppEntry> = emptyList()
+    // Always show the built-in Browser (No Shizuku) tile immediately on the very first frame.
+    private var apps: List<AppEntry> = listOf(AppRepository.builtInBrowser())
     private var tab = Tab.APPS
     private var settingsPage = 0 // 0 = General, 1 = SM-R323 Optics
     private var page = 0
@@ -106,7 +107,8 @@ class Scene(
     // ---------------------------------------------------------------- UI construction
 
     fun setApps(list: List<AppEntry>) {
-        apps = list
+        val hasBrowser = list.any { it.isBuiltInBrowser }
+        apps = if (hasBrowser) list else listOf(AppRepository.builtInBrowser()) + list
         buildHome()
     }
 

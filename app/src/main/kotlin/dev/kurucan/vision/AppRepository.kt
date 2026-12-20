@@ -34,7 +34,7 @@ object AppRepository {
         ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE, ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE,
     )
 
-    private fun builtInBrowser(): AppEntry {
+    fun builtInBrowser(): AppEntry {
         val back = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
         val bc = Canvas(back)
         val grad = android.graphics.LinearGradient(
@@ -70,19 +70,30 @@ object AppRepository {
     }
 
     fun load(context: Context): List<AppEntry> {
-        val launcher = context.getSystemService(LauncherApps::class.java)
-        val collator = Collator.getInstance(Locale.getDefault())
-        val installed = launcher.getActivityList(null, Process.myUserHandle())
-            .filter { it.componentName.packageName != context.packageName }
-            .map { info ->
-                val (back, front) = layers(info.getIcon(0) ?: context.packageManager.defaultActivityIcon)
-                AppEntry(
-                    info.label.toString(), info.componentName.flattenToString(),
-                    info.activityInfo.screenOrientation in LANDSCAPE, back, front,
-                )
-            }
-            .sortedWith { a, b -> collator.compare(a.label, b.label) }
-        return listOf(builtInBrowser()) + installed
+        val browser = builtInBrowser()
+        val installed = runCatching {
+            val launcher = context.getSystemService(LauncherApps::class.java)
+            val collator = Collator.getInstance(Locale.getDefault())
+            launcher.getActivityList(null, Process.myUserHandle())
+                .filter { it.componentName.packageName != context.packageName }
+                .mapNotNull { info ->
+                    runCatching {
+                        val (back, front) = layers(info.getIcon(0) ?: context.packageManager.defaultActivityIcon)
+                        AppEntry(
+                            info.label?.toString() ?: info.componentName.packageName,
+                            info.componentName.flattenToString(),
+                            info.activityInfo.screenOrientation in LANDSCAPE,
+                            back,
+                            front,
+                        )
+                    }.getOrNull()
+                }
+                .sortedWith { a, b -> collator.compare(a.label, b.label) }
+        }.getOrElse {
+            android.util.Log.e("Vision", "Failed to load installed apps", it)
+            emptyList()
+        }
+        return listOf(browser) + installed
     }
 
     private fun layers(icon: Drawable): Pair<Bitmap, Bitmap> {

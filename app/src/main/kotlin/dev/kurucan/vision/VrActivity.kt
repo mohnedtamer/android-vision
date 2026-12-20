@@ -99,6 +99,9 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         prefs = Prefs(this)
+        if (intent.hasExtra("stereo")) {
+            prefs.stereo = intent.getBooleanExtra("stereo", true)
+        }
         stereo = prefs.stereo
         head = HeadTracker(this)
         audio = getSystemService(AudioManager::class.java)
@@ -131,10 +134,12 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                 if (scene == null) exit() else post { it.onBack() }
             }
         })
-        io.execute {
-            apps = AppRepository.load(this)
-            post { it.setApps(apps) }
-        }
+        // Load installed apps on a dedicated thread so it never stalls the GL/window thread or crashes silently.
+        Thread({
+            val loaded = AppRepository.load(this)
+            apps = loaded
+            post { it.setApps(loaded) }
+        }, "load-apps").start()
         io.scheduleWithFixedDelay(::watchWindows, 1, 1, TimeUnit.SECONDS)
     }
 
