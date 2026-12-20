@@ -17,26 +17,22 @@ import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.pow
-import kotlin.math.sin
 
-/** The whole UI: home view, app windows, pointer. Runs only on the GL thread. */
+/** The whole 3DoF VR UI: home view, app windows, gaze/stick pointer. Runs only on the GL thread. */
 class Scene(
     context: Context,
     private val prefs: Prefs,
     private val shell: ShellClient,
     private val thermal: ThermalGuard,
-    private val room: Room,
     private val host: Host,
 ) {
     interface Host {
-        /** Creates the virtual display and launches the app in the background. */
         fun openWindow(window: AppWindow)
         fun closeWindow(window: AppWindow)
         fun launchOnPhone(component: String)
         fun settingsChanged()
+        fun toggleCamera()
         fun recenter()
-        fun rescan()
-        /** Retries if the shell service hasn't started. */
         fun reconnect()
         fun volume(step: Int): String
         fun exit()
@@ -54,24 +50,16 @@ class Scene(
     private val tabs = Panel(yaw = 29f, dist = 2f)
     private val status = Panel(pitch = 19.5f, dist = 2f)
     private val toast = Panel(pitch = -17f, dist = 1.5f)
-    private val scan = Panel(pitch = -11f, dist = 1.6f)
-    /** Small menu that opens above the hand when the palm faces the user. */
-    private val wrist = Panel(dist = 1.2f)
-    private var wristUntil = 0L
-    private var palmSince = 0L
-    /** Window in cinema mode and its previous placement (position, yaw, pitch, scale, distance, moved by user). */
+    /** Window in cinema mode and its previous placement. */
     private var cinema: AppWindow? = null
     private var cinemaBack = FloatArray(8)
     /** Share of the real world turned into the virtual environment (percent). */
     private var immersion = 0
-    private var scanning = false
-    private var scanShown = -1
     private var toastText = ""
-    private val wallProgram = Program(Shaders.WALL_V, Shaders.WALL_F)
-    private var wallAlpha = 0f
     private var toastUntil = 0L
     private var apps: List<AppEntry> = emptyList()
     private var tab = Tab.APPS
+    private var settingsPage = 0 // 0 = General, 1 = SM-R323 Optics
     private var page = 0
     private var pageAnim = 0f
     private var pageCount = 1
@@ -97,28 +85,8 @@ class Scene(
     private var grabYaw = 0f
     private var grabPitch = 0f
     private var grabDistance = 2f
-    private var pressYaw = 0f
-    private var pressPitch = 0f
-    /** Head position in the room. */
-    private val eye = FloatArray(3)
-    // Hand: the target arrives from the camera at ~30/s; the pointer eases toward it every frame.
-    private var handSeen = false
-    private var handFresh = false
-    private var handPressed = false
-    private var closeness = 0f
-    private val tipTarget = FloatArray(10)
-    private val tips = FloatArray(10)
-    private val handNow = FloatArray(2)
-    private val handPressAt = FloatArray(2)
-    /** Where the user aimed before the fingers started closing; the click goes there. */
-    private val aimAt = FloatArray(2)
-    private var aimTime = 0L
-    private val handShift = FloatArray(2)
-    private var handDepth = 0f
-    private var depthAtPress = 0f
+    private val eye = FloatArray(3) // 3DoF: head stays at origin
     private val headNow = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
-    private var headGaze = false
-    private var gazeStart: FloatArray? = null
     private var dwell = 0f
     private var dwellElement: Element? = null
     private val dwellRay = FloatArray(3)
@@ -127,7 +95,6 @@ class Scene(
     private val tmp = FloatArray(3)
     private val model = FloatArray(16)
     private val headInv = FloatArray(16)
-    private val identity = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
 
     init {
         for (i in thumbnails.indices) thumbnails[i] = environment.thumbnail(i)
@@ -143,7 +110,20 @@ class Scene(
         buildHome()
     }
 
-    private fun label(panel: Panel, value: String, x: Float, y: Float, em: Float, weight: Int = 500, maxEm: Float = 40f, align: Float = 0f, alpha: Float = 1f): Element {
+    fun syncEnvironment() {
+        environment.select(prefs.environment)
+        if (prefs.environment != Environment.CAMERA) {
+            immersion = 0
+            environment.immersion = 0f
+        }
+        statusText = ""
+        if (tab == Tab.ENVIRONMENTS || tab == Tab.SETTINGS) buildHome()
+    }
+
+    private fun label(
+        panel: Panel, value: String, x: Float, y: Float, em: Float,
+        weight: Int = 500, maxEm: Float = 40f, align: Float = 0f, alpha: Float = 1f,
+    ): Element {
         val t = text.text(value, weight, maxEm)
         val h = em * t.height / TextPainter.PX
         val w = h * t.width / t.height
@@ -153,7 +133,10 @@ class Scene(
         })
     }
 
-    private fun button(panel: Panel, glyph: Glyph, x: Float, y: Float, size: Float, selected: Boolean = false, glass: Boolean = false, action: () -> Unit) {
+    private fun button(
+        panel: Panel, glyph: Glyph, x: Float, y: Float, size: Float,
+        selected: Boolean = false, glass: Boolean = false, action: () -> Unit,
+    ) {
         val base = if (glass) Element(x, y, size, size, Shaders.GLASS).apply { color = floatArrayOf(0f, 0f, 0f, 0f) }
         else Element(x, y, size, size, Shaders.SOLID).apply { color = floatArrayOf(1f, 1f, 1f, if (selected) 0.28f else 0f) }
         base.radius = size / 2
@@ -215,7 +198,6 @@ class Scene(
             }
         }
         if (pageCount > 1) {
-            // Initials instead of page dots: jump straight to a page in a long list.
             val step = minOf(0.105f, 1.5f / pageCount)
             home.add(Element(0f, -0.60f, step * pageCount + 0.05f, 0.105f, Shaders.GLASS).apply { radius = 0.0525f; color = floatArrayOf(0f, 0f, 0f, 0f) })
             pages.forEachIndexed { p, list ->
@@ -230,12 +212,10 @@ class Scene(
         }
     }
 
-    /** Pages wrap around: going back from the first page lands on the last, and forward from the last lands on the first. */
     private fun goTo(target: Int) {
         if (pageCount <= 1) return
         val next = ((target % pageCount) + pageCount) % pageCount
         if (next == page) return
-        // When wrapping, don't slide past every page: the new page enters from one side.
         if (target < 0) pageAnim = next + 1f
         else if (target >= pageCount) pageAnim = next - 1f
         page = next
@@ -243,7 +223,7 @@ class Scene(
     }
 
     private fun buildEnvironments() {
-        val names = listOf("Lake", "Moon", "Dunes", "Real world")
+        val names = listOf("Lake", "Moon", "Dunes", "Camera")
         for (i in 0..3) {
             val x = if (i % 2 == 0) -0.33f else 0.33f
             val y = if (i < 2) 0.27f else -0.22f
@@ -253,8 +233,13 @@ class Scene(
             card.lift = 0.05f
             card.onClick = {
                 prefs.environment = i
+                if (i != Environment.CAMERA) {
+                    prefs.lastVirtualEnv = i
+                    immersion = 0
+                    environment.immersion = 0f
+                }
                 environment.select(i)
-                if (i != Environment.CAMERA) { immersion = 0; environment.immersion = 0f }
+                statusText = ""
                 host.settingsChanged()
                 buildHome()
             }
@@ -263,7 +248,6 @@ class Scene(
             label(home, if (selected) "● ${names[i]}" else names[i], x, y - 0.125f, 0.045f, 650).apply { z = 0.01f; lift = 0.05f }
         }
         if (prefs.environment != Environment.CAMERA) return
-        // Gradually turns the real world into the selected landscape.
         val y = -0.56f
         home.add(Element(0f, y, 1.26f, 0.14f, Shaders.GLASS).apply { radius = 0.07f; color = floatArrayOf(0f, 0f, 0f, 0f) })
         label(home, "Blend", -0.57f, y, 0.042f, 600, align = -1f).z = 0.005f
@@ -294,7 +278,6 @@ class Scene(
         label(home, "$immersion%", 0.425f, y, 0.04f, 650).z = 0.005f
     }
 
-    /** How much of the real world turns into the landscape; when raised from 0 it starts from the current gaze direction. */
     private fun setImmersion(percent: Int) {
         val next = percent.coerceIn(0, 100)
         if (prefs.environment != Environment.CAMERA) return
@@ -305,10 +288,10 @@ class Scene(
     }
 
     private fun buildSettings() {
-        val rows = 11
-        val rowH = 0.118f
-        val w = 1.36f
-        home.add(Element(0f, 0f, w, rows * rowH + 0.08f, Shaders.GLASS).apply { radius = 0.09f; color = floatArrayOf(0f, 0f, 0f, 0f) })
+        val w = 1.44f
+        val rowH = 0.122f
+        val rows = 9
+        home.add(Element(0f, 0f, w, rows * rowH + 0.10f, Shaders.GLASS).apply { radius = 0.09f; color = floatArrayOf(0f, 0f, 0f, 0f) })
         var index = 0
         fun rowY() = ((rows - 1) / 2f - index++) * rowH
         fun changed() {
@@ -317,7 +300,7 @@ class Scene(
         }
         fun toggle(title: String, value: Boolean, set: (Boolean) -> Unit) {
             val y = rowY()
-            label(home, title, -w / 2 + 0.09f, y, 0.047f, align = -1f).z = 0.005f
+            label(home, title, -w / 2 + 0.09f, y, 0.046f, align = -1f).z = 0.005f
             home.add(Element(w / 2 - 0.15f, y, 0.15f, 0.085f, Shaders.SOLID).apply {
                 radius = 0.0425f
                 color = if (value) floatArrayOf(0.2f, 0.78f, 0.35f, 1f) else floatArrayOf(1f, 1f, 1f, 0.18f)
@@ -328,8 +311,8 @@ class Scene(
         }
         fun stepper(title: String, value: String, change: (Int) -> Unit) {
             val y = rowY()
-            label(home, title, -w / 2 + 0.09f, y, 0.047f, align = -1f).z = 0.005f
-            for ((glyph, x, d) in listOf(Triple(Glyph.MINUS, w / 2 - 0.40f, -1), Triple(Glyph.PLUS, w / 2 - 0.12f, 1))) {
+            label(home, title, -w / 2 + 0.09f, y, 0.046f, align = -1f).z = 0.005f
+            for ((glyph, x, d) in listOf(Triple(Glyph.MINUS, w / 2 - 0.44f, -1), Triple(Glyph.PLUS, w / 2 - 0.12f, 1))) {
                 home.add(Element(x, y, 0.1f, 0.1f, Shaders.SOLID).apply {
                     radius = 0.05f
                     color = floatArrayOf(1f, 1f, 1f, 0.14f)
@@ -338,56 +321,107 @@ class Scene(
                 })
                 home.add(Element(x, y, 0.05f, 0.05f, Shaders.IMAGE).apply { tex = text.glyph(glyph).id; z = 0.008f })
             }
-            label(home, value, w / 2 - 0.26f, y, 0.042f, 600).z = 0.005f
+            label(home, value, w / 2 - 0.28f, y, 0.042f, 600).z = 0.005f
         }
-        toggle("Gaze to select", prefs.dwell) { prefs.dwell = it }
-        toggle("Hand tracking (pinch)", prefs.hands) { prefs.hands = it }
-        toggle("Pointer follows my hand", prefs.handPointer) { prefs.handPointer = it }
-        toggle("VR headset view", prefs.stereo) { prefs.stereo = it }
-        toggle("Wrist menu (turn your palm toward you)", prefs.wristMenu) { prefs.wristMenu = it }
-        toggle("Record demo video (flat, 1080p)", prefs.demo) { prefs.demo = it }
-        stepper("Volume", host.volume(0)) { host.volume(it) }
-        stepper("Eye distance (IPD)", "${prefs.ipdMm} mm") { prefs.ipdMm += it }
-        stepper("Field of view", "${100 * 42 / prefs.lensMm}%") { prefs.lensMm -= it * 2 }
-        stepper("Lens correction", "${prefs.distortion}%") { prefs.distortion += it * 10 }
-        val y = rowY()
-        home.add(Element(if (room.active) -0.3f else 0f, y, 0.5f, 0.1f, Shaders.SOLID).apply {
-            radius = 0.05f
-            color = floatArrayOf(1f, 1f, 1f, 0.16f)
-            onClick = { host.recenter() }
-        })
-        label(home, "Recenter", if (room.active) -0.3f else 0f, y, 0.045f, 600).z = 0.008f
-        if (room.active) {
-            home.add(Element(0.3f, y, 0.52f, 0.1f, Shaders.SOLID).apply {
-                radius = 0.05f
-                color = floatArrayOf(1f, 1f, 1f, 0.16f)
-                onClick = { host.rescan() }
+
+        // Top sub-page selector: General | SM-R323 Optics
+        val py = rowY()
+        for ((p, name) in listOf("General", "Gear VR R323 Optics").withIndex()) {
+            val x = if (p == 0) -0.34f else 0.34f
+            home.add(Element(x, py, 0.60f, 0.09f, Shaders.SOLID).apply {
+                radius = 0.045f
+                color = floatArrayOf(1f, 1f, 1f, if (settingsPage == p) 0.30f else 0.10f)
+                onClick = { settingsPage = p; buildHome() }
             })
-            label(home, "Rescan room", 0.3f, y, 0.042f, 600).z = 0.008f
+            label(home, name, x, py, 0.042f, 650).z = 0.008f
+        }
+
+        if (settingsPage == 0) {
+            toggle("Camera passthrough (X / LB+RB)", prefs.environment == Environment.CAMERA) { host.toggleCamera() }
+            toggle("Gaze to select (dwell)", prefs.dwell) { prefs.dwell = it }
+            toggle("VR headset view (stereo)", prefs.stereo) { prefs.stereo = it }
+            toggle("Record demo video (1080p)", prefs.demo) { prefs.demo = it }
+            stepper("Max windows", "${prefs.maxWindows}") {
+                prefs.maxWindows += it
+                if (prefs.maxWindows == 3) toast("3 windows may warm up the Kirin 970")
+            }
+            stepper("Stick speed", "${prefs.stickSpeed}%") { prefs.stickSpeed += it * 15 }
+            stepper("Volume", host.volume(0)) { host.volume(it) }
+            val by = rowY()
+            home.add(Element(0f, by, 0.56f, 0.098f, Shaders.SOLID).apply {
+                radius = 0.049f
+                color = floatArrayOf(1f, 1f, 1f, 0.18f)
+                onClick = { host.recenter() }
+            })
+            label(home, "Recenter view (Select)", 0f, by, 0.043f, 600).z = 0.008f
+        } else {
+            // Preset selector row
+            val ry = rowY()
+            for (p in 0..2) {
+                val x = (p - 1) * 0.42f
+                home.add(Element(x, ry, 0.39f, 0.088f, Shaders.SOLID).apply {
+                    radius = 0.044f
+                    color = floatArrayOf(1f, 1f, 1f, if (prefs.lensPreset == p) 0.32f else 0.10f)
+                    onClick = {
+                        prefs.applyLensPreset(p)
+                        toast("Preset: ${Prefs.presetName(p)}")
+                        changed()
+                    }
+                })
+                label(home, Prefs.presetName(p), x, ry, 0.036f, 600).z = 0.008f
+            }
+            stepper("IPD (eye distance)", "${prefs.ipdMm} mm") { prefs.ipdMm += it }
+            stepper("Screen–lens distance", "${prefs.lensMm} mm") { prefs.lensMm += it }
+            stepper("Barrel k1", String.format(Locale.US, "%.2f", prefs.k1Pct / 100f)) { prefs.k1Pct += it * 2 }
+            stepper("Barrel k2", String.format(Locale.US, "%.2f", prefs.k2Pct / 100f)) { prefs.k2Pct += it * 2 }
+            stepper("Viewport scale", "${prefs.viewportScale}%") { prefs.viewportScale += it * 2 }
+            stepper("Vertical offset", "${prefs.verticalOffsetMm} mm") { prefs.verticalOffsetMm += it }
+            val by = rowY()
+            home.add(Element(0f, by, 0.62f, 0.095f, Shaders.SOLID).apply {
+                radius = 0.0475f
+                color = floatArrayOf(1f, 1f, 1f, 0.18f)
+                onClick = {
+                    prefs.applyLensPreset(Prefs.PRESET_GEAR_VR_R323)
+                    toast("Reset to Gear VR SM-R323")
+                    changed()
+                }
+            })
+            label(home, "Reset SM-R323 defaults", 0f, by, 0.042f, 600).z = 0.008f
         }
     }
 
     private fun refreshStatus() {
         val time = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date())
-        val hand = if (room.active && !room.tracked) "   ·   Finding position" else if (!prefs.hands) "" else if (handSeen) "   ·   Hand visible" else "   ·   Looking for hand"
-        val value = "$time   ·   ${thermal.batteryPercent}%   ·   ${thermal.batteryTemp.toInt()}°C" + hand +
+        val camOn = prefs.environment == Environment.CAMERA
+        val value = "$time  ·  ${thermal.batteryPercent}%  ·  ${thermal.batteryTemp.toInt()}°C  ·  ${if (camOn) "CAM ON" else "CAM OFF"}" +
             if (windows.isNotEmpty()) "|w" else ""
         if (value == statusText) return
         statusText = value
         status.rebuild {
             val hasWindows = windows.isNotEmpty()
-            status.add(Element(0f, if (hasWindows) 0.06f else 0f, if (prefs.hands || room.active) 1.15f else 0.74f, 0.09f, Shaders.GLASS).apply { radius = 0.045f; color = floatArrayOf(0f, 0f, 0f, 0f); blocks = false })
-            label(status, value.removeSuffix("|w"), 0f, if (hasWindows) 0.06f else 0f, 0.042f, 600).z = 0.005f
+            val yTop = if (hasWindows) 0.06f else 0f
+            status.add(Element(-0.18f, yTop, 0.80f, 0.09f, Shaders.GLASS).apply {
+                radius = 0.045f; color = floatArrayOf(0f, 0f, 0f, 0f); blocks = false
+            })
+            label(status, value.removeSuffix("|w"), -0.18f, yTop, 0.039f, 600).z = 0.005f
+
+            // Quick camera passthrough toggle pill
+            status.add(Element(0.42f, yTop, 0.34f, 0.09f, Shaders.SOLID).apply {
+                radius = 0.045f
+                color = if (camOn) floatArrayOf(0.20f, 0.78f, 0.35f, 0.85f) else floatArrayOf(1f, 1f, 1f, 0.22f)
+                hitPad = 0.015f
+                onClick = { host.toggleCamera() }
+            })
+            label(status, if (camOn) "Cam: ON" else "Cam: OFF", 0.42f, yTop, 0.038f, 650).z = 0.006f
+
             if (hasWindows) {
                 status.add(Element(-0.15f, -0.055f, 0.52f, 0.095f, Shaders.GLASS).apply {
-                    radius = 0.0475f
-                    color = floatArrayOf(0f, 0f, 0f, 0f)
+                    radius = 0.0475f; color = floatArrayOf(0f, 0f, 0f, 0f)
                     onClick = { setHome(false) }
                 })
                 label(status, "Open windows (${windows.size})", -0.15f, -0.055f, 0.038f, 600).z = 0.006f
                 status.add(Element(0.27f, -0.055f, 0.28f, 0.095f, Shaders.GLASS).apply {
-                    radius = 0.0475f
-                    color = floatArrayOf(0f, 0f, 0f, 0f)
+                    radius = 0.0475f; color = floatArrayOf(0f, 0f, 0f, 0f)
                     onClick = { gather() }
                 })
                 label(status, "Gather", 0.27f, -0.055f, 0.038f, 600).z = 0.006f
@@ -407,7 +441,7 @@ class Scene(
         toast.targetYaw = rayYaw()
         toast.yaw = toast.targetYaw
         toast.visible = true
-        toastUntil = SystemClock.uptimeMillis() + 4500
+        toastUntil = SystemClock.uptimeMillis() + 3500
     }
 
     // ---------------------------------------------------------------- windows
@@ -429,9 +463,9 @@ class Scene(
             } else toast("Shizuku is off. Complete the steps on the start screen")
             return
         }
-        // No window is ever closed automatically, so unsaved work isn't lost.
-        if (windows.size >= MAX_WINDOWS) {
-            toast("Up to $MAX_WINDOWS windows can be open. Close one first")
+        val cap = prefs.maxWindows.coerceIn(1, MAX_WINDOWS)
+        if (windows.size >= cap) {
+            toast("Max $cap window${if (cap == 1) "" else "s"} open. Close one or raise limit in Settings")
             return
         }
         val window = AppWindow(app, app.landscape, shell)
@@ -443,21 +477,18 @@ class Scene(
         host.openWindow(window)
     }
 
-    /** Opens the app that was selected while waiting for the connection. */
     fun onShellReady() {
         val app = waiting ?: return
         waiting = null
         if (homeVisible) open(app)
     }
 
-    /** The newest goes in the middle, the others on either side; windows moved by the user are left alone. */
     private fun arrange() {
         val center = home.yaw
-        fun yawOf(w: AppWindow) = deg(atan2(-(w.panel.targetPos[0] - eye[0]), -(w.panel.targetPos[2] - eye[2])))
+        fun yawOf(w: AppWindow) = deg(atan2(-w.panel.targetPos[0], -w.panel.targetPos[2]))
         val taken = windows.filter { it.movedByUser }.map(::yawOf).toMutableList()
         for (w in windows.asReversed()) {
             if (w.movedByUser) continue
-            // Don't open on top of a manually placed window; use the nearest free direction.
             val yaw = center + (floatArrayOf(0f, 45f, -45f, 90f, -90f).firstOrNull { o -> taken.none { abs(angle(it - center - o)) < 38f } } ?: 0f)
             taken += yaw
             place(w, yaw, 0f, 2f)
@@ -486,7 +517,6 @@ class Scene(
         button(p, Glyph.ROTATE, -0.205f, y, 0.115f, glass = true) { if (win.flip(true)) buildWindow(win) }
         button(p, Glyph.MINUS, 0.205f, y, 0.115f, glass = true) { resize(win, -0.12f) }
         button(p, Glyph.PLUS, 0.34f, y, 0.115f, glass = true) { resize(win, 0.12f) }
-        // Bottom-right corner: grab and drag to change width and height independently.
         p.add(Element(w / 2 + 0.026f, -h / 2 - 0.027f, 0.1f, 0.1f, Shaders.IMAGE).apply {
             tex = text.glyph(Glyph.CORNER).id
             color = floatArrayOf(1f, 1f, 1f, 0.85f)
@@ -496,30 +526,18 @@ class Scene(
         })
     }
 
-    /** Places the window at the given distance along the gaze; snaps it to a scanned wall if one is in the way. */
     private fun place(win: AppWindow, yaw: Float, pitch: Float, distance: Float) {
         val p = win.panel
         val dir = FloatArray(3)
         Panel.direction(yaw, pitch, dir)
-        var d = distance.coerceIn(0.6f, Room.MAX_DISTANCE)
+        val d = distance.coerceIn(0.6f, MAX_DISTANCE)
         p.targetYaw = yaw
         p.targetPitch = pitch
-        val wall = if (room.active) room.hit(eye, dir) else null
-        if (wall != null && d > wall.distance - 0.35f) {
-            d = (wall.distance - 0.05f).coerceAtLeast(0.5f)
-            if (wall.vertical) {
-                // Like a picture on the wall: parallel to the surface.
-                p.targetYaw = deg(atan2(wall.normal[0], wall.normal[2]))
-                p.targetPitch = 0f
-            }
-        }
         for (i in 0..2) p.targetPos[i] = eye[i] + dir[i] * d
         win.distance = d
-        // A distant window grows like a giant screen, so text stays readable.
         p.targetScale = (d / 2f).pow(0.85f)
     }
 
-    /** Cinema: the window becomes a giant screen ahead, the surroundings dim, other windows hide. */
     private fun toggleCinema(win: AppWindow) {
         if (cinema === win) {
             exitCinema(true)
@@ -535,7 +553,6 @@ class Scene(
         cinema = win
         focused = win
         place(win, deg(atan2(headNow[8], headNow[10])), 3f, 4.5f)
-        // Make it span ~70 degrees (relative to the wall distance if snapped).
         p.targetScale = (1.4f * win.distance / win.width).coerceIn(1f, 9f)
         environment.dim = 1f
         buildWindow(win)
@@ -558,7 +575,6 @@ class Scene(
         buildWindow(win)
     }
 
-    /** Lines up all windows on an arc in front of the gaze direction. */
     private fun gather() {
         exitCinema(false)
         if (windows.isEmpty()) return
@@ -571,52 +587,12 @@ class Scene(
         toast("Windows gathered in front of you")
     }
 
-    private fun openWrist() {
-        // Slightly above the fingertips, in the direction of the hand.
-        var x = 0f
-        var top = -9f
-        for (i in 0 until 10 step 2) { x += tipTarget[i] / 5; top = maxOf(top, tipTarget[i + 1]) }
-        val dir = FloatArray(3)
-        toWorld(x, top + 0.12f, dir)
-        wrist.yaw = deg(atan2(-dir[0], -dir[2])); wrist.targetYaw = wrist.yaw
-        wrist.pitch = deg(asin(dir[1].coerceIn(-1f, 1f))).coerceIn(-50f, 50f); wrist.targetPitch = wrist.pitch
-        wrist.alpha = 0f
-        wrist.visible = true
-        wristUntil = SystemClock.uptimeMillis() + 6000
-        buildWrist()
-    }
-
-    private fun buildWrist(): Unit = wrist.rebuild {
-        val real = prefs.environment == Environment.CAMERA
-        val items = buildList {
-            add(Triple(Glyph.APPS, "Home") { if (windows.isNotEmpty()) setHome(!homeVisible) })
-            add(Triple(Glyph.ARRANGE, "Gather") { gather() })
-            add(Triple(Glyph.RECENTER, "Recenter") { host.recenter() })
-            if (real) add(Triple(Glyph.IMMERSE, "Immersion $immersion%") {
-                setImmersion(if (immersion >= 100) 0 else if (immersion >= 50) 100 else 50)
-                toast(if (immersion == 0) "Real world" else "Immersion $immersion%")
-                if (tab == Tab.ENVIRONMENTS) buildHome()
-            })
-        }
-        val step = 0.2f
-        val w = items.size * step + 0.06f
-        wrist.add(Element(0f, -0.02f, w, 0.27f, Shaders.GLASS).apply { radius = 0.08f; color = floatArrayOf(0f, 0f, 0f, 0.15f) })
-        for ((i, item) in items.withIndex()) {
-            val x = (i - (items.size - 1) / 2f) * step
-            button(wrist, item.first, x, 0.025f, 0.13f, glass = true) {
-                wrist.visible = false
-                item.third()
-            }
-            label(wrist, item.second, x, -0.1f, 0.032f, 600, 6f).z = 0.006f
-        }
-    }
-
     private fun push(win: AppWindow, factor: Float) {
         val p = win.panel
         val to = FloatArray(3) { p.targetPos[it] - eye[it] }
         val d = hypot(hypot(to[0], to[1]), to[2]).coerceAtLeast(0.1f)
         win.movedByUser = true
-        place(win, deg(atan2(-to[0], -to[2])), deg(asin(to[1] / d)), d * factor)
+        place(win, deg(atan2(-to[0], -to[2])), deg(asin((to[1] / d).coerceIn(-1f, 1f))), d * factor)
         showDistance(win)
     }
 
@@ -626,62 +602,40 @@ class Scene(
         toastUntil = SystemClock.uptimeMillis() + 1200
     }
 
-    // ---------------------------------------------------------------- room scanning
-
-    fun startScan() {
-        scanning = true
-        room.findPlanes(true)
-        scanShown = -1
-        environment.select(Environment.CAMERA)
-        scan.yaw = rayYaw()
-        scan.targetYaw = scan.yaw
-    }
-
-    /** The camera stopped (heat or error): don't get stuck on the scan screen. */
-    fun cancelScan(message: String) {
-        if (scanning) finishScan(message) else toast(message)
-    }
-
-    private fun finishScan(message: String) {
-        scanning = false
-        room.findPlanes(false)
-        environment.select(prefs.environment)
-        recentered()
-        toast(message)
-    }
-
-    private fun updateScan() {
-        // The text follows the gaze with a slight lag and holds still for small movements so its button can be aimed at.
-        val headYaw = deg(atan2(headNow[8], headNow[10]))
-        if (abs(angle(headYaw - scan.targetYaw)) > 22f) scan.targetYaw = headYaw
-        val value = (room.progress * 100).toInt()
-        val shown = if (room.tracked) value else -2
-        if (shown != scanShown) {
-            scanShown = shown
-            scan.rebuild {
-                scan.add(Element(0f, 0f, 1.06f, 0.40f, Shaders.GLASS).apply { radius = 0.08f; color = floatArrayOf(0f, 0f, 0f, 0.15f) })
-                label(scan, "Scan your room", 0f, 0.13f, 0.056f, 700).z = 0.005f
-                label(
-                    scan, if (room.tracked) "Slowly look around, at the walls and the floor" else "Move a little side to side, finding position",
-                    0f, 0.06f, 0.036f, 500,
-                ).z = 0.005f
-                scan.add(Element(0f, 0f, 0.8f, 0.022f, Shaders.SOLID).apply { radius = 0.011f; color = floatArrayOf(1f, 1f, 1f, 0.2f); z = 0.004f })
-                val w = 0.8f * (value / 100f).coerceAtLeast(0.03f)
-                scan.add(Element(-0.4f + w / 2, 0f, w, 0.022f, Shaders.SOLID).apply { radius = 0.011f; z = 0.006f })
-                scan.add(Element(0f, -0.11f, 0.34f, 0.095f, Shaders.SOLID).apply {
-                    radius = 0.0475f
-                    color = floatArrayOf(1f, 1f, 1f, 0.22f)
-                    onClick = { finishScan(if (room.walls.isEmpty()) "No surfaces found. You can rescan from Settings" else "Done. Grab a window by its bar to push it away") }
-                })
-                label(scan, if (value >= 35) "Enough" else "Skip", 0f, -0.11f, 0.042f, 600).z = 0.008f
-            }
-        }
-        if (value >= 100) finishScan("Room ready. Grab a window by its bar to push it away")
-    }
-
     private fun resize(win: AppWindow, delta: Float) {
         win.size = (win.size + delta).coerceIn(0.5f, 2.5f)
         buildWindow(win)
+    }
+
+    /** Controller shortcut: LB/RB pull/push focused window (or flip launcher pages when on Home). */
+    fun bumper(right: Boolean) {
+        if (homeVisible) {
+            if (tab == Tab.APPS) goTo(page + if (right) 1 else -1)
+            return
+        }
+        val win = focused ?: return
+        push(win, if (right) 1.25f else 1f / 1.25f)
+    }
+
+    /** Controller shortcut: LT/RT resize focused window smaller/larger. */
+    fun triggerResize(larger: Boolean) {
+        if (homeVisible) return
+        val win = focused ?: return
+        resize(win, if (larger) 0.12f else -0.12f)
+    }
+
+    /** Controller D-pad/right stick: scroll active app window or switch launcher pages. */
+    fun onScroll(h: Float, v: Float) {
+        val target = hit
+        val win = target?.element?.window ?: if (!homeVisible) focused else null
+        if (win != null && !homeVisible) {
+            val u = if (target?.element?.window === win) target.x / win.width + 0.5f else 0.5f
+            val vv = if (target?.element?.window === win) 0.5f - target.y / win.height else 0.5f
+            win.scroll(u, vv, h, v)
+        } else if (homeVisible && tab == Tab.APPS) {
+            if (v < -0.1f || h > 0.1f) goTo(page + 1)
+            else if (v > 0.1f || h < -0.1f) goTo(page - 1)
+        }
     }
 
     fun close(win: AppWindow) {
@@ -699,6 +653,7 @@ class Scene(
     fun closeAll() {
         windows.toList().forEach(::close)
     }
+
     fun openWindows(): List<AppWindow> = windows.toList()
 
     fun onDisplayRotated(displayId: Int) {
@@ -715,7 +670,6 @@ class Scene(
         homeVisible = visible || windows.isEmpty()
         if (homeVisible) {
             exitCinema(true)
-            // The home view opens in the current gaze direction.
             val yaw = rayYaw()
             if (abs(angle(yaw - home.yaw)) > 25f) {
                 home.yaw = yaw; home.targetYaw = yaw
@@ -726,19 +680,15 @@ class Scene(
         }
     }
 
-    /** Physical back key: back inside an app, exit on the home view. */
     fun onBack() {
-        if (scanning) return finishScan("Scan skipped")
         val win = focused
         if (!homeVisible && win != null) back(win) else host.exit()
     }
 
     fun onHome() {
-        if (scanning) return
         if (windows.isNotEmpty()) setHome(!homeVisible)
     }
 
-    /** Bluetooth keyboard keys go to the focused app. */
     fun onKey(action: Int, code: Int, meta: Int): Boolean {
         val win = focused ?: return false
         if (homeVisible) return false
@@ -746,130 +696,25 @@ class Scene(
         return true
     }
 
-    fun onScroll(h: Float, v: Float) {
-        val target = hit ?: return
-        val win = target.element?.window
-        if (win != null) win.scroll(target.x / win.width + 0.5f, 0.5f - target.y / win.height, h, v)
-        else if (homeVisible && tab == Tab.APPS && v != 0f) goTo(page + if (v < 0) 1 else -1)
-    }
-
     fun recentered() {
-        // While the room is tracked the world is fixed; only the UI moves to the gaze direction.
-        val yaw = if (room.active) deg(atan2(headNow[8], headNow[10])) else 0f
+        val yaw = 0f
         for (p in listOf(home, status)) { p.yaw = yaw; p.targetYaw = yaw }
         tabs.yaw = yaw + 29f; tabs.targetYaw = tabs.yaw
-        if (!room.active) windows.forEach { it.movedByUser = false }
+        windows.forEach { it.movedByUser = false }
         arrange()
     }
 
     // ---------------------------------------------------------------- pointer
 
     private fun rayYaw() = deg(atan2(-ray[0], -ray[2]))
-    private fun rayPitch() = deg(asin(ray[1].coerceIn(-1f, 1f)))
 
-    /** If [active] is false (single-screen mode, not touching), no highlight is shown. */
+    fun setHeadMatrix(head: FloatArray) {
+        head.copyInto(headNow)
+    }
+
     fun setRay(x: Float, y: Float, z: Float, active: Boolean) {
         pointerActive = active
         ray[0] = x; ray[1] = y; ray[2] = z
-    }
-
-    fun setHead(position: FloatArray) = position.copyInto(eye)
-
-    /** Every frame after [setRay]: if a hand is visible, moves the pointer between the fingertips. */
-    fun pointWithHand(head: FloatArray, dt: Float, stereo: Boolean, touching: Boolean) {
-        head.copyInto(headNow)
-        if (!handSeen || touching) return
-        pointerActive = true
-        if (handFresh) {
-            tipTarget.copyInto(tips)
-            handFresh = false
-        }
-        for (i in 0 until 10 step 2) {
-            val dx = tipTarget[i] - tips[i]
-            val dy = tipTarget[i + 1] - tips[i + 1]
-            // Damp jitter when slow, don't lag when fast.
-            val k = 1f - exp(-dt * (9f + 130f * hypot(dx, dy)))
-            tips[i] += dx * k
-            tips[i + 1] += dy * k
-        }
-        handNow[0] = (tips[0] + tips[2]) / 2
-        handNow[1] = (tips[1] + tips[3]) / 2
-        val now = SystemClock.uptimeMillis()
-        if (!handPressed) {
-            if (closeness < 0.55f) {
-                handNow.copyInto(aimAt)
-                aimTime = now
-            }
-            val fade = exp(-dt * 8f)
-            handShift[0] *= fade
-            handShift[1] *= fade
-        }
-        headGaze = stereo && !prefs.handPointer
-        aimHand()
-    }
-
-    private fun aimHand() {
-        if (headGaze) {
-            // Gaze selection: while pressed, the hand's motion moves the pointer, not the head.
-            val start = gazeStart ?: return
-            val yaw = rad(start[0] - (handNow[0] - handPressAt[0]) * 65f)
-            val pitch = rad((start[1] + (handNow[1] - handPressAt[1]) * 65f).coerceIn(-85f, 85f))
-            ray[0] = -sin(yaw) * cos(pitch); ray[1] = sin(pitch); ray[2] = -cos(yaw) * cos(pitch)
-        } else toWorld(handNow[0] + handShift[0], handNow[1] + handShift[1], ray)
-    }
-
-    /** World direction from view-angle tangents. */
-    private fun toWorld(x: Float, y: Float, out: FloatArray) {
-        val n = hypot(hypot(x, y), 1f)
-        for (i in 0..2) out[i] = (headNow[i] * x + headNow[4 + i] * y - headNow[8 + i]) / n
-    }
-
-    fun handAt(points: FloatArray, close: Float, depth: Float, palm: Float = 0f) {
-        points.copyInto(tipTarget)
-        closeness = close
-        // If an open palm faces the user for a moment, the wrist menu opens.
-        val now = SystemClock.uptimeMillis()
-        if (prefs.wristMenu && !scanning && !isDown && palm > 0.5f && close < 0.35f) {
-            if (palmSince == 0L) palmSince = now
-            else if (now - palmSince > 450 && !wrist.visible) openWrist()
-            if (wrist.visible) wristUntil = maxOf(wristUntil, now + 2500)
-        } else palmSince = 0L
-        if (!handSeen) {
-            handSeen = true
-            handFresh = true
-            handDepth = depth
-            handShift.fill(0f)
-        }
-        handDepth += (depth - handDepth) * 0.25f
-    }
-
-    fun handGone() {
-        handSeen = false
-        closeness = 0f
-    }
-
-    fun handPress() {
-        if (isDown) return
-        handPressed = true
-        handNow.copyInto(handPressAt)
-        gazeStart = floatArrayOf(rayYaw(), rayPitch())
-        // The cursor drifts while the fingers close; click where the user aimed just before.
-        val sx = aimAt[0] - handNow[0]
-        val sy = aimAt[1] - handNow[1]
-        if (SystemClock.uptimeMillis() - aimTime < 600 && hypot(sx, sy) < 0.12f) {
-            handShift[0] = sx
-            handShift[1] = sy
-        }
-        aimHand()
-        depthAtPress = handDepth
-        press()
-    }
-
-    fun handRelease() {
-        if (!handPressed) return
-        release()
-        handPressed = false
-        gazeStart = null
     }
 
     /** true if the press landed on something. */
@@ -882,30 +727,21 @@ class Scene(
         downAt = SystemClock.uptimeMillis()
         longFired = false
         swiped = false
-        // Pressing outside the wrist menu closes it.
-        if (wrist.visible && h?.panel !== wrist) wrist.visible = false
         val e = h?.element
         if (e?.window != null) {
-            focus(e.window!!)
-            e.window!!.touchDown(h.x / e.w + 0.5f, 0.5f - h.y / e.h, handPressed)
+            focused = e.window
+            e.window!!.touchDown(h.x / e.w + 0.5f, 0.5f - h.y / e.h, false)
         }
-        pressYaw = rayYaw()
-        pressPitch = rayPitch()
         grabYaw = rayYaw()
-        grabPitch = rayPitch()
+        grabPitch = deg(asin(ray[1].coerceIn(-1f, 1f)))
         if (e?.grab == true) {
-            windows.firstOrNull { it.panel === h.panel }?.let(::focus)
-            // Direction and distance of the window center as seen from the head.
+            windows.firstOrNull { it.panel === h.panel }?.let { focused = it }
             val to = FloatArray(3) { h.panel.pos[it] - eye[it] }
             grabDistance = hypot(hypot(to[0], to[1]), to[2]).coerceAtLeast(0.3f)
             grabYaw = angle(deg(atan2(-to[0], -to[2])) - grabYaw)
             grabPitch = deg(asin((to[1] / grabDistance).coerceIn(-1f, 1f))) - grabPitch
         }
         return e != null
-    }
-
-    private fun focus(win: AppWindow) {
-        focused = win
     }
 
     private fun drag() {
@@ -917,7 +753,6 @@ class Scene(
             e?.corner == true -> {
                 val w = windows.firstOrNull { it.panel === p.panel } ?: return
                 if (!p.panel.intersect(eye, ray, tmp)) return
-                // Doubled around the center: the window grows equally on both sides and stays in place.
                 val nw = w.clampMeters((tmp[0] - 0.026f) * 2)
                 val nh = w.clampMeters((-tmp[1] - 0.027f) * 2)
                 val old = w.preview
@@ -929,21 +764,19 @@ class Scene(
             e?.grab == true -> {
                 val w = windows.firstOrNull { it.panel === p.panel } ?: return
                 w.movedByUser = true
-                // Reaching forward pushes the window away, pulling back brings it closer.
-                val reach = if (handPressed && depthAtPress > 0.05f) handDepth / depthAtPress else 1f
-                val factor = if (abs(reach - 1f) < 0.06f) 1f else (reach - if (reach > 1f) 0.06f else -0.06f).coerceIn(0.4f, 2.5f).pow(3f)
-                place(w, rayYaw() + grabYaw, (rayPitch() + grabPitch).coerceIn(-60f, 60f), grabDistance * factor)
-                if (room.active || factor != 1f) showDistance(w)
+                val pitch = deg(asin(ray[1].coerceIn(-1f, 1f)))
+                place(w, rayYaw() + grabYaw, (pitch + grabPitch).coerceIn(-60f, 60f), grabDistance)
+                showDistance(w)
             }
             p.panel === home && tab == Tab.APPS -> {
                 val moved = angle(rayYaw() - grabYaw)
-                if (!swiped && !longFired && abs(moved) > if (handPressed) 10f else 6f) {
+                if (!swiped && !longFired && abs(moved) > 6f) {
                     swiped = true
                     goTo(page + if (moved > 0) 1 else -1)
                 }
             }
         }
-        if (e?.onLong != null && !longFired && !swiped && !handPressed && SystemClock.uptimeMillis() - downAt > 800 && hit?.element === e) {
+        if (e?.onLong != null && !longFired && !swiped && SystemClock.uptimeMillis() - downAt > 800 && hit?.element === e) {
             longFired = true
             e.onLong?.invoke()
         }
@@ -960,22 +793,15 @@ class Scene(
             w.preview?.let { (pw, ph) -> w.preview = null; w.resizeTo(pw, ph) }
             buildWindow(w)
         }
-        else if (!longFired && !swiped) {
-            // Small slips during a hand press must not cancel the click.
-            val steady = handPressed && hypot(angle(rayYaw() - pressYaw), rayPitch() - pressPitch) < 6f
-            if (steady || hit?.element === e) e.onClick?.invoke()
-        }
+        else if (!longFired && !swiped && hit?.element === e) e.onClick?.invoke()
     }
 
     private fun panels(): List<Panel> = buildList {
-        if (wrist.alpha > 0.01f) add(wrist)
         if (toast.alpha > 0.01f) add(toast)
         if (status.alpha > 0.01f) add(status)
         if (tabs.alpha > 0.01f) add(tabs)
         if (home.alpha > 0.01f) add(home)
-        if (scan.alpha > 0.01f) add(scan)
-        // Nearer windows cover farther ones.
-        windows.sortedBy { w -> hypot(hypot(w.panel.pos[0] - eye[0], w.panel.pos[1] - eye[1]), w.panel.pos[2] - eye[2]) - if (w === focused) 0.3f else 0f }
+        windows.sortedBy { w -> hypot(hypot(w.panel.pos[0], w.panel.pos[1]), w.panel.pos[2]) - if (w === focused) 0.3f else 0f }
             .forEach { add(it.panel) }
     }
 
@@ -995,14 +821,14 @@ class Scene(
             }
             if (blocked) return Hit(panel, null, x, y, t)
         }
-        // Allow page swipes from empty space too.
-        if (homeVisible && !scanning && home.intersect(eye, ray, tmp) && abs(tmp[0]) < 0.95f && abs(tmp[1]) < 0.75f) return Hit(home, null, tmp[0], tmp[1], tmp[2])
+        if (homeVisible && home.intersect(eye, ray, tmp) && abs(tmp[0]) < 0.95f && abs(tmp[1]) < 0.75f)
+            return Hit(home, null, tmp[0], tmp[1], tmp[2])
         return null
     }
 
     private fun updateDwell(dt: Float) {
         val e = hit?.element
-        if (!prefs.dwell || handSeen || isDown || e == null || e.grab) {
+        if (!prefs.dwell || isDown || e == null || e.grab) {
             dwell = 0f
             dwellElement = e
             return
@@ -1021,7 +847,6 @@ class Scene(
             dwellSpent = true
             press()
             release()
-            // If the button rebuilt the panel, the new element must not count as a "new gaze".
             hit = pick()
             dwellElement = hit?.element
         }
@@ -1035,21 +860,13 @@ class Scene(
         environment.update(dt)
         refreshStatus()
         if (toast.visible && now > toastUntil) toast.visible = false
-        if (scanning) updateScan()
-        scan.visible = scanning
-        home.visible = homeVisible && !scanning
+        home.visible = homeVisible
         tabs.visible = home.visible
         status.visible = home.visible
-        val grabbing = isDown && pressed?.element?.grab == true
-        wallAlpha += ((if (scanning) 1f else if (grabbing) 0.8f else 0f) - wallAlpha) * ease
         pageAnim += (page - pageAnim) * ease
-        if (wrist.visible) {
-            if (hit?.panel === wrist) wristUntil = maxOf(wristUntil, now + 2000)
-            if (now > wristUntil || scanning) wrist.visible = false
-        }
-        for (p in listOf(home, tabs, status, toast, scan, wrist)) p.update(ease, eye)
+        for (p in listOf(home, tabs, status, toast)) p.update(ease, eye)
         for (w in windows) {
-            w.panel.visible = !homeVisible && !scanning && (cinema == null || cinema === w)
+            w.panel.visible = !homeVisible && (cinema == null || cinema === w)
             w.panel.update(if (isDown && pressed?.panel === w.panel) 1f - exp(-dt * 16f) else ease, eye)
             w.updateTexture()
             w.panel.elements.firstOrNull { it.window != null }?.let {
@@ -1071,7 +888,6 @@ class Scene(
 
     private fun layoutPages() {
         var index = 0
-        // On opening, icons glide in from outside.
         val spread = 1f + (1f - home.alpha) * 0.35f
         var previous: Element? = null
         for (e in home.elements) {
@@ -1088,7 +904,7 @@ class Scene(
     }
 
     fun draw(head: FloatArray, viewProj: FloatArray, tan: FloatArray) {
-        environment.draw(head, tan, viewProj, eye)
+        environment.draw(head, tan)
         Matrix.transposeM(headInv, 0, head, 0)
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
         for (program in arrayOf(quad, quadExternal)) {
@@ -1102,24 +918,9 @@ class Scene(
             glUniform2f(program["uCamTan"], Environment.CAM_TAN_X, Environment.CAM_TAN_Y)
             glUniform1f(program["uFade"], environment.fade)
         }
-        if (wallAlpha > 0.02f) drawWalls(viewProj)
         Gl.bind(0, environment.texture)
         for (panel in panels().asReversed()) for (e in panel.elements) drawElement(panel, e)
         drawPointer()
-    }
-
-    private fun drawWalls(viewProj: FloatArray) {
-        wallProgram.use()
-        glUniformMatrix4fv(wallProgram["uViewProj"], 1, false, viewProj, 0)
-        glUniform1f(wallProgram["uAlpha"], wallAlpha)
-        glBindBuffer(GL_ARRAY_BUFFER, 0)
-        glEnableVertexAttribArray(0)
-        glDisableVertexAttribArray(1)
-        for (w in room.walls) {
-            glUniformMatrix4fv(wallProgram["uModel"], 1, false, w.matrix, 0)
-            glVertexAttribPointer(0, 2, GL_FLOAT, false, 0, w.buffer)
-            glDrawArrays(GL_TRIANGLE_FAN, 0, w.polygon.size / 2)
-        }
     }
 
     private fun drawElement(panel: Panel, e: Element) {
@@ -1164,49 +965,25 @@ class Scene(
         glUniform1f(quad["uPad"], 0.004f)
         glUniform1f(quad["uHover"], 0f)
         glUniform1f(quad["uAlpha"], 1f)
-        glUniform4f(quad["uColor"], 1f, 1f, 1f, 0.85f)
-        val size = t * if (isDown) 0.009f else 0.013f
+        glUniform4f(quad["uColor"], 1f, 1f, 1f, 0.9f)
+        val size = t * if (isDown) 0.010f else 0.014f
         glUniform1i(quad["uMode"], Shaders.SOLID)
         glUniform2f(quad["uSize"], size, size)
         glUniform1f(quad["uRadius"], size / 2)
         drawUnit()
-        val ring = if (handSeen) closeness.coerceAtLeast(0.01f) else if (dwell > 0.12f) dwell else 0f
-        if (ring > 0f) {
+        if (dwell > 0.12f) {
             glUniform1i(quad["uMode"], Shaders.RING)
             glUniform2f(quad["uSize"], t * 0.042f, t * 0.042f)
-            glUniform1f(quad["uParam"], ring)
+            glUniform1f(quad["uParam"], dwell)
             drawUnit()
         }
-        if (handSeen) drawFingertips(t)
     }
 
     private fun billboard(dir: FloatArray, t: Float) {
         Matrix.setIdentityM(model, 0)
-        Matrix.translateM(model, 0, eye[0] + dir[0] * t, eye[1] + dir[1] * t, eye[2] + dir[2] * t)
+        Matrix.translateM(model, 0, dir[0] * t, dir[1] * t, dir[2] * t)
         Matrix.rotateM(model, 0, deg(atan2(-dir[0], -dir[2])), 0f, 1f, 0f)
         Matrix.rotateM(model, 0, deg(asin(dir[1].coerceIn(-1f, 1f))), 1f, 0f, 0f)
-    }
-
-    /** A marker on each fingertip; the selecting thumb and index finger stand out. */
-    private fun drawFingertips(depth: Float) {
-        // The camera image sits at infinity; markers must too, so they line up with the finger in both eyes.
-        val t = if (environment.realWorld) 20f else depth
-        val dir = FloatArray(3)
-        for (i in 0 until 10 step 2) {
-            val main = i < 4
-            toWorld(tips[i], tips[i + 1], dir)
-            billboard(dir, t)
-            glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
-            for (glow in 0..1) {
-                val size = t * (if (main) 0.022f else 0.012f) * if (glow == 0) 1.9f else 1f
-                glUniform1i(quad["uMode"], Shaders.SOLID)
-                if (main && closeness > 0.97f) glUniform4f(quad["uColor"], 0.35f, 0.9f, 0.5f, if (glow == 0) 0.25f else 0.95f)
-                else glUniform4f(quad["uColor"], 0.45f, 0.75f, 1f, (if (glow == 0) 0.22f else 0.95f) * if (main) 1f else 0.6f)
-                glUniform2f(quad["uSize"], size, size)
-                glUniform1f(quad["uRadius"], size / 2)
-                drawUnit()
-            }
-        }
     }
 
     private fun place(panel: FloatArray, x: Float, y: Float, z: Float, scale: Float) {
@@ -1225,9 +1002,9 @@ class Scene(
     companion object {
         const val PER_PAGE = 13
         const val MAX_WINDOWS = 3
+        const val MAX_DISTANCE = 12f
         private val DWELL_COS = cos(rad(1.3f))
 
-        /** 4-5-4 honeycomb layout. */
         fun slot(i: Int): Pair<Float, Float> = when {
             i < 4 -> (i - 1.5f) * 0.32f to 0.345f
             i < 9 -> (i - 6f) * 0.32f to 0f

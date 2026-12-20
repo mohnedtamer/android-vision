@@ -9,24 +9,32 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 class CoreTest {
-    // Poco F5: 2400x1080, 395 ppi
-    private val lens = LensGeometry(0.1543f, 0.0694f, 0.063f, 0.042f, 1f)
+    // Huawei Mate 10 (5.9" 16:9): ~130.6 x 73.5 mm active area with Gear VR SM-R323 default optics
+    private val lens = LensGeometry(
+        screenWidth = LensGeometry.MATE10_WIDTH_M,
+        screenHeight = LensGeometry.MATE10_HEIGHT_M,
+        ipd = 0.063f,
+        screenToLens = 0.038f,
+        k1 = 0.28f,
+        k2 = 0.24f,
+        viewportScale = 1f,
+        verticalOffset = 0f,
+    )
 
     @Test fun lensCenterShowsStraightAhead() {
         val uv = FloatArray(2)
-        lens.leftEyeUv((0.1543f - 0.063f) / 0.1543f, 0.5f, uv)
+        val w = LensGeometry.MATE10_WIDTH_M
+        lens.leftEyeUv((w - 0.063f) / w, 0.5f, uv)
         assertEquals(lens.outer / (lens.outer + lens.inner), uv[0], 1e-3f)
         assertEquals(0.5f, uv[1], 1e-3f)
     }
 
     @Test fun distortionGrowsTowardsEdge() {
         assertTrue(lens.distort(0.5f) / 0.5f > lens.distort(0.1f) / 0.1f)
-        assertTrue(lens.vertical in 1.0f..1.2f)
+        assertTrue(lens.vertical in 1.0f..1.22f)
     }
 
     @Test fun uprightLandscapePhoneLooksForward() {
-        // Phone upright: rotated 90 degrees about x, then counter-clockwise for landscape.
-        // Device->world: x_device up (0,0,1), y_device left (-1,0,0), z_device toward viewer (0,-1,0).
         val r = floatArrayOf(0f, 0f, 1f, 0f, -1f, 0f, 0f, 0f, 0f, -1f, 0f, 0f, 0f, 0f, 0f, 1f)
         val out = FloatArray(16)
         HeadTracker.headFromDevice(r, 1 /* ROTATION_90 */, out)
@@ -38,33 +46,6 @@ class CoreTest {
         val out = FloatArray(4)
         HeadTracker.integrate(floatArrayOf(0f, 0f, 0f, 1f), floatArrayOf(0f, 0f, 2f), 0.05f, out)
         assertArrayEquals(floatArrayOf(0f, 0f, sin(0.05f), cos(0.05f)), out, 1e-5f)
-    }
-
-    @Test fun pinchClicksOnceAndSurvivesShortLoss() {
-        val log = StringBuilder()
-        val p = PinchDetector(object : PinchDetector.Sink {
-            override fun onHand(tips: FloatArray, closeness: Float, depth: Float, palm: Float) = assertTrue(closeness in 0f..1f)
-            override fun onPinchDown() { log.append("D") }
-            override fun onPinchUp() { log.append("U") }
-            override fun onHandLost() { log.append("L") }
-        })
-        fun gap(vararg g: Float) = g.forEach { p.update(FloatArray(10), it, 0.4f) }
-        gap(0.9f, 0.2f, 0.9f) // single-frame noise
-        assertEquals("", log.toString())
-        gap(0.2f, 0.2f, 0.40f, 0.40f, 0.6f, 0.2f) // values between thresholds and a single open frame don't release
-        p.lost(); p.lost(); gap(0.2f)
-        assertEquals("D", log.toString())
-        gap(0.6f, 0.6f)
-        assertEquals("DU", log.toString())
-        gap(0.2f, 0.2f); repeat(14) { p.lost() }
-        assertEquals("DUDUL", log.toString())
-    }
-
-    @Test fun wallPolygonAreaAndInside() {
-        val square = floatArrayOf(-1f, -1f, 1f, -1f, 1f, 1f, -1f, 1f)
-        assertEquals(4f, Geometry.area(square), 1e-5f)
-        assertTrue(Geometry.inside(square, 0.9f, -0.9f))
-        assertTrue(!Geometry.inside(square, 1.1f, 0f))
     }
 
     @Test fun panelDirectionLeftAndUpArePositive() {
@@ -79,14 +60,14 @@ class CoreTest {
 
     @Test fun lensFillsWholeScreenWithoutBlack() {
         val out = FloatArray(2)
-        for (mm in listOf(32, 42, 60)) for (strength in listOf(0f, 1f, 1.6f)) {
-            val lens = LensGeometry(0.1543f, 0.0694f, 0.063f, mm / 1000f, strength)
+        for (mm in listOf(32, 38, 42, 60)) for (k1 in listOf(0f, 0.28f, 0.44f)) for (k2 in listOf(0f, 0.24f)) {
+            val l = LensGeometry(LensGeometry.MATE10_WIDTH_M, LensGeometry.MATE10_HEIGHT_M, 0.063f, mm / 1000f, k1, k2)
             for (j in 0..32) {
                 var last = -1f
                 for (i in 0..32) {
-                    lens.leftEyeUv(i / 32f, j / 32f, out)
+                    l.leftEyeUv(i / 32f, j / 32f, out)
                     assertTrue(out[0] in 0f..1f && out[1] in 0f..1f)
-                    assertTrue(out[0] >= last) // image must not fold over
+                    assertTrue(out[0] >= last)
                     last = out[0]
                 }
             }

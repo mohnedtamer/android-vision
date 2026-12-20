@@ -31,9 +31,6 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.Vision">
 
-        <!-- Room scanning is optional; without ARCore the app runs without it. -->
-        <meta-data android:name="com.google.ar.core" android:value="optional" />
-
         <activity
             android:name=".StartActivity"
             android:exported="true"

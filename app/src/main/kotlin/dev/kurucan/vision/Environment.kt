@@ -3,13 +3,9 @@ package dev.kurucan.vision
 import android.graphics.Bitmap
 import android.opengl.GLES30.*
 import android.opengl.GLUtils
-import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.asin
-import kotlin.math.atan2
-import kotlin.math.cos
+import kotlin.math.exp
 
-/** Background: procedural environments or the real world from the camera. Used only on the GL thread. */
+/** Background: procedural environments or the real world from the rear camera. Used only on the GL thread. */
 class Environment(private val drawQuad: () -> Unit) {
     private val generator = Program(Shaders.SCREEN_V, Shaders.ENV_F)
     private val sky = Program(Shaders.SCREEN_V, Shaders.SKY_F)
@@ -18,7 +14,7 @@ class Environment(private val drawQuad: () -> Unit) {
     private var cameraSize = 0 to 0
 
     private var shown = -1
-    private var wanted = 0
+    private var wanted = CAMERA
     private var tile = -1
     var fade = 0f
         private set
@@ -35,37 +31,24 @@ class Environment(private val drawQuad: () -> Unit) {
     private var dimNow = 0f
     private val blendPainter = runCatching { Program(Shaders.SCREEN_V, Shaders.BLEND_F) }.getOrNull()
     private val shade get() = fade * (1f - 0.8f * dimNow)
+    private var genTick = 0
 
     /** The blend opens around [yaw] (degrees), the gaze direction. */
     fun immersionToward(yaw: Float) {
         Panel.direction(yaw, 0f, immersionCenter)
     }
 
-    /** null if the driver doesn't support it: continue without the room view. */
-    private val roomPainter = runCatching { Program(Shaders.SCREEN_V, Shaders.ROOM_F) }
-        .onFailure { android.util.Log.e("Vision", "room painter", it) }.getOrNull()
-    private val livePainter = runCatching { Program(Shaders.LIVE_V, Shaders.LIVE_F) }
-        .onFailure { android.util.Log.e("Vision", "live painter", it) }.getOrNull()
-    private var liveTexture = 0
-    private var roomPano: Target? = null
-    private var roomFrames = 0
-    private var paintTick = 0
-    private var genTick = 0
-    private val live = FloatArray(16)
-    private val lens = FloatArray(4)
-
-    /** The real world is shown (live camera or scanned room). */
+    /** The real world camera feed is currently shown. */
     val realWorld get() = shown == CAMERA
-    /** Without room scanning, the camera image is head-locked. */
-    val isCamera get() = shown == CAMERA && roomPano == null
-    val texture get() = if (shown == CAMERA) roomPano?.tex ?: cameraTex else pano?.tex ?: 0
+    val isCamera get() = shown == CAMERA
+    val texture get() = if (shown == CAMERA) cameraTex else pano?.tex ?: 0
 
     fun select(kind: Int) {
         wanted = kind
     }
 
     fun thumbnail(kind: Int): Int {
-        val t = Target(384, 240, mipmaps = true)
+        val t = Target(256, 160, mipmaps = true)
         t.bind()
         generator.use()
         glUniform1i(generator["uKind"], kind)
@@ -78,26 +61,26 @@ class Environment(private val drawQuad: () -> Unit) {
         return t.tex
     }
 
-    /** Spreads heavy generation across frames: doesn't stall or overheat the GPU. */
+    /** Spreads generation across frames: doesn't stall or overheat the Kirin 970 GPU. */
     fun update(dt: Float) {
         if (shown != wanted) {
             fade = (fade - dt * 3f).coerceAtLeast(0f)
             if (fade > 0f) return
             if (wanted == CAMERA) {
-                if (cameraTex == 0 && roomPano == null) return // waiting for the first frame
+                if (cameraTex == 0) return // waiting for the first camera frame
                 shown = CAMERA
                 return
             }
             if (generate(wanted)) shown = wanted
         } else {
-            fade = (fade + dt * 1.2f).coerceAtMost(1f)
+            fade = (fade + dt * 1.4f).coerceAtMost(1f)
         }
-        // While in the real world, the virtual environment is prepared piece by piece in the background for blending.
+        // While in camera passthrough, prepare the virtual blend environment slowly in the background.
         if (shown == CAMERA && immersion > 0f && genTick++ % 2 == 0) generate(immersionKind)
         val ready = shown == CAMERA && panoKind == immersionKind && blendPainter != null
-        immersionNow += ((if (ready) immersion else 0f) - immersionNow) * (1f - kotlin.math.exp(-dt * 2.2f))
+        immersionNow += ((if (ready) immersion else 0f) - immersionNow) * (1f - exp(-dt * 2.2f))
         if (immersionNow < 0.002f && immersion == 0f) immersionNow = 0f
-        dimNow += (dim - dimNow) * (1f - kotlin.math.exp(-dt * 3f))
+        dimNow += (dim - dimNow) * (1f - exp(-dt * 3f))
     }
 
     /** Generates one tile of the environment; true when all are done. */
@@ -129,135 +112,6 @@ class Environment(private val drawQuad: () -> Unit) {
         return true
     }
 
-    /** Room scanning was disabled; the camera image is head-locked again. */
-    fun dropRoom() {
-        roomPano = null
-    }
-
-    /** Paints what the camera sees into the surroundings; every place looked at stays in place at full resolution. */
-    fun paintRoom(room: Room, motion: Float) {
-        // The room view isn't visible in a virtual environment; don't waste heat.
-        if (shown != CAMERA && wanted != CAMERA) return
-        val roomPainter = checkNotNull(roomPainter) { "no room painter" }
-        val target = roomPano ?: Target(PANO_W, PANO_H, mipmaps = true, repeat = true).also {
-            roomPano = it
-            it.bind()
-            glClearColor(0f, 0f, 0f, 0f) // alpha 0: not seen yet
-            glClear(GL_COLOR_BUFFER_BIT)
-        }
-        room.cameraRotation.copyInto(live)
-        room.lens.copyInto(lens)
-        liveTexture = room.texture
-        // Frames in motion are blurry and leave gray streaks: only paint while the head moves slowly.
-        // The surroundings update every other frame: invisible to the eye, halves the GPU load.
-        if (motion > 0.25f || paintTick++ % 2 != 0) {
-            glBindFramebuffer(GL_FRAMEBUFFER, 0)
-            return
-        }
-        target.bind()
-        roomPainter.use()
-        Gl.bind(0, room.texture, android.opengl.GLES11Ext.GL_TEXTURE_EXTERNAL_OES)
-        glUniform1i(roomPainter["uTex"], 0)
-        glUniformMatrix4fv(roomPainter["uLive"], 1, false, live, 0)
-        glUniform4fv(roomPainter["uLens"], 1, lens, 0)
-        glEnable(GL_BLEND)
-        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
-        glEnable(GL_SCISSOR_TEST)
-        // Only the slice the camera sees is painted.
-        val pitch = asin((-live[9]).coerceIn(-1f, 1f))
-        val yaw = atan2(-live[8], live[10])
-        val half = 0.80f
-        val y0 = (((pitch - half) / PI + 0.5) * PANO_H).toInt().coerceIn(0, PANO_H)
-        val y1 = (((pitch + half) / PI + 0.5) * PANO_H).toInt().coerceIn(0, PANO_H)
-        if (abs(pitch) > 0.6f) {
-            glScissor(0, y0, PANO_W, y1 - y0)
-            drawQuad()
-        } else {
-            val w = (half / cos(pitch + if (pitch > 0) 0.5f else -0.5f) / PI * PANO_W).toInt().coerceAtMost(PANO_W)
-            val x0 = ((yaw / (2 * PI) + 0.5) * PANO_W).toInt() - w / 2
-            for (shift in intArrayOf(-PANO_W, 0, PANO_W)) {
-                val a = (x0 + shift).coerceIn(0, PANO_W)
-                val c = (x0 + shift + w).coerceIn(0, PANO_W)
-                if (c <= a) continue
-                glScissor(a, y0, c - a, y1 - y0)
-                drawQuad()
-            }
-        }
-        glDisable(GL_SCISSOR_TEST)
-        glBindFramebuffer(GL_FRAMEBUFFER, 0)
-        if (shown == CAMERA && roomFrames++ % 120 == 0) { // for glass blur and filling gaps
-            Gl.bind(0, target.tex)
-            glGenerateMipmap(GL_TEXTURE_2D)
-        }
-    }
-
-    private val handPainter = runCatching { Program(Shaders.SCREEN_V, Shaders.HAND_F) }.getOrNull()
-    private var handTarget: Target? = null
-
-    private val pbo = IntArray(2)
-    private val fences = LongArray(2)
-    private var pboNext = 0
-    private var pboSize = 0
-
-    /**
-     * Downscales the camera frame to [w]x[h] and starts an asynchronous readback. A synchronous read waits for the GPU
-     * and stalls rendering every time, so the result is collected on a later frame with [takeHands].
-     */
-    fun startHands(room: Room, w: Int, h: Int, flip: Boolean) {
-        val painter = handPainter ?: return
-        if (fences[pboNext] != 0L) return // previous readback not collected yet
-        val target = handTarget?.takeIf { it.width == w && it.height == h } ?: Target(w, h).also { handTarget?.release(); handTarget = it }
-        if (pbo[0] == 0 || pboSize != w * h * 4) {
-            if (pbo[0] != 0) glDeleteBuffers(2, pbo, 0)
-            glGenBuffers(2, pbo, 0)
-            pboSize = w * h * 4
-            for (id in pbo) {
-                glBindBuffer(GL_PIXEL_PACK_BUFFER, id)
-                glBufferData(GL_PIXEL_PACK_BUFFER, pboSize, null, GL_STREAM_READ)
-            }
-        }
-        target.bind()
-        glDisable(GL_BLEND)
-        painter.use()
-        Gl.bind(0, room.texture, android.opengl.GLES11Ext.GL_TEXTURE_EXTERNAL_OES)
-        glUniform1i(painter["uTex"], 0)
-        glUniform1i(painter["uFlip"], if (flip) 1 else 0)
-        drawQuad()
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo[pboNext])
-        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, 0)
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0)
-        fences[pboNext] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
-        pboNext = 1 - pboNext
-        glBindFramebuffer(GL_FRAMEBUFFER, 0)
-        glEnable(GL_BLEND)
-    }
-
-    /** Fills [out] if a readback has finished. Never waits. */
-    fun takeHands(out: () -> java.nio.ByteBuffer?): Boolean {
-        for (k in 0..1) {
-            val i = (pboNext + k) % 2 // oldest first
-            val f = fences[i]
-            if (f == 0L) continue
-            val state = glClientWaitSync(f, 0, 0)
-            if (state != GL_ALREADY_SIGNALED && state != GL_CONDITION_SATISFIED) continue
-            glDeleteSync(f)
-            fences[i] = 0L
-            val buffer = out() ?: return false
-            glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo[i])
-            val mapped = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, pboSize, GL_MAP_READ_BIT) as? java.nio.ByteBuffer
-            val ok = mapped != null
-            if (mapped != null) {
-                buffer.clear()
-                buffer.put(mapped)
-                buffer.flip()
-            }
-            glUnmapBuffer(GL_PIXEL_PACK_BUFFER)
-            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0)
-            return ok
-        }
-        return false
-    }
-
     fun uploadCamera(bitmap: Bitmap) {
         val size = bitmap.width to bitmap.height
         if (cameraTex == 0 || size != cameraSize) {
@@ -272,7 +126,7 @@ class Environment(private val drawQuad: () -> Unit) {
     }
 
     /** [tan]: tangents of the left, bottom, right and top view angles. */
-    fun draw(head: FloatArray, tan: FloatArray, viewProj: FloatArray, eye: FloatArray) {
+    fun draw(head: FloatArray, tan: FloatArray) {
         glDisable(GL_BLEND)
         sky.use()
         Gl.bind(0, texture)
@@ -280,12 +134,11 @@ class Environment(private val drawQuad: () -> Unit) {
         glUniformMatrix4fv(sky["uHead"], 1, false, head, 0)
         glUniform4fv(sky["uTan"], 1, tan, 0)
         glUniform1f(sky["uFade"], shade)
-        glUniform1i(sky["uCamera"], if (isCamera) 1 else if (realWorld) 2 else 0)
+        glUniform1i(sky["uCamera"], if (isCamera) 1 else 0)
         glUniform2f(sky["uCamTan"], CAM_TAN_X, CAM_TAN_Y)
         drawQuad()
         glEnable(GL_BLEND)
         if (shown != CAMERA) return
-        if (roomPano != null && livePainter != null) drawLive(viewProj, eye)
         val painter = blendPainter
         if (immersionNow > 0.003f && painter != null && panoKind == immersionKind) {
             glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
@@ -301,28 +154,15 @@ class Environment(private val drawQuad: () -> Unit) {
         }
     }
 
-    private fun drawLive(viewProj: FloatArray, eye: FloatArray) {
-        val livePainter = livePainter ?: return
-        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
-        livePainter.use()
-        Gl.bind(0, liveTexture, android.opengl.GLES11Ext.GL_TEXTURE_EXTERNAL_OES)
-        glUniform1i(livePainter["uTex"], 0)
-        glUniformMatrix4fv(livePainter["uViewProj"], 1, false, viewProj, 0)
-        glUniform3fv(livePainter["uEye"], 1, eye, 0)
-        glUniformMatrix4fv(livePainter["uLive"], 1, false, live, 0)
-        glUniform4fv(livePainter["uLens"], 1, lens, 0)
-        glUniform1f(livePainter["uFade"], shade)
-        drawQuad()
-    }
-
     companion object {
         const val CAMERA = 3
-        /** Poco F5 main camera: 6.49 x 4.87 mm sensor, 4.68 mm focal length. */
-        const val CAM_TAN_X = 0.694f
-        const val CAM_TAN_Y = 0.521f
-        private const val PANO_W = 4096
-        private const val PANO_H = 2048
-        private const val TILE = 512
+        /** Huawei Mate 10 rear camera (27mm eq, 16:9 720p): ~66° HFOV. */
+        const val CAM_TAN_X = 0.65f
+        const val CAM_TAN_Y = 0.366f
+        // Reduced from 4096x2048 for smooth Mali-G72 MP12 performance & 4 GB RAM budget.
+        private const val PANO_W = 2048
+        private const val PANO_H = 1024
+        private const val TILE = 256
         private const val COLS = PANO_W / TILE
         private const val ROWS = PANO_H / TILE
     }

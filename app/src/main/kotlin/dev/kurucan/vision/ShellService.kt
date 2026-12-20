@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.os.Build
 import android.os.IBinder
 import android.os.Process
 import android.os.SystemClock
@@ -16,6 +17,7 @@ import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
+import androidx.annotation.RequiresApi
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
@@ -23,14 +25,20 @@ import kotlin.system.exitProcess
 /**
  * Run by Shizuku in a separate process with the shell (adb) identity.
  *
- * It does only three things: creates virtual displays, launches apps on them, and sends touch/key input to them.
- * It contains no commands for uninstalling packages, clearing data or changing settings. When the main process
- * dies, Shizuku kills this process too, and the system cleans up the virtual displays on its own.
+ * API 29 / EMUI 12 compatible:
+ * - Guards AttributionSource (API 31+) behind a dedicated subclass.
+ * - Uses only virtual display flags supported by the current Android version.
+ * - Falls back to ActivityTaskManager.getAllStackInfosOnDisplay on Android 10–11.
+ * - Guards setDisplayImePolicy (API 30+) gracefully.
  */
 @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "BlockedPrivateApi")
 class ShellService(base: Context) : IShellService.Stub() {
 
-    private val context = ShellContext(base)
+    private val context: Context = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        ShellContext31(base)
+    } else {
+        ShellContextBase(base)
+    }
     private val displays = ConcurrentHashMap<Int, VirtualDisplay>()
 
     private val inputManager = service("input", "android.hardware.input.IInputManager")
@@ -40,7 +48,7 @@ class ShellService(base: Context) : IShellService.Stub() {
     private val setDisplayId = InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
 
     override fun destroy() {
-        displays.values.forEach { it.release() }
+        displays.values.forEach { runCatching { it.release() } }
         exitProcess(0)
     }
 
@@ -48,19 +56,20 @@ class ShellService(base: Context) : IShellService.Stub() {
         val manager = DisplayManager::class.java.getDeclaredConstructor(Context::class.java)
             .apply { isAccessible = true }
             .newInstance(context)
-        val display = if (android.os.Build.VERSION.SDK_INT >= 34) {
-            // Apps in windows render at 30 fps: enough for video and reading, at half the heat.
-            // The headset view itself still renders at 60 Hz, so head motion stays smooth.
+        val flags = displayFlags()
+        val display = if (Build.VERSION.SDK_INT >= 34) {
             val config = android.hardware.display.VirtualDisplayConfig.Builder(name, width, height, dpi)
-                .setFlags(DISPLAY_FLAGS)
+                .setFlags(flags)
                 .setSurface(surface)
                 .setRequestedRefreshRate(APP_FPS)
                 .build()
             runCatching { manager.createVirtualDisplay(config, null, null) }.getOrNull()
-                ?: manager.createVirtualDisplay(name, width, height, dpi, surface, DISPLAY_FLAGS)
-        } else manager.createVirtualDisplay(name, width, height, dpi, surface, DISPLAY_FLAGS)
+                ?: manager.createVirtualDisplay(name, width, height, dpi, surface, flags)
+        } else {
+            manager.createVirtualDisplay(name, width, height, dpi, surface, flags)
+        }
         display ?: error("createVirtualDisplay returned null")
-        val id = display!!.display.displayId
+        val id = display.display.displayId
         displays[id] = display
         useLocalKeyboard(id)
         return id
@@ -80,9 +89,7 @@ class ShellService(base: Context) : IShellService.Stub() {
 
     override fun launch(displayId: Int, component: String): String? {
         if (!displays.containsKey(displayId)) return "Display closed"
-        // Only a plain "package/activity" name is accepted, so nothing can be smuggled in as an extra `am` option.
         if (!COMPONENT.matches(component)) return "Invalid component"
-        // Arguments are passed as an array; no shell interpretation.
         val process = ProcessBuilder(
             "am", "start", "--display", displayId.toString(),
             "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER",
@@ -96,18 +103,27 @@ class ShellService(base: Context) : IShellService.Stub() {
         return output.lineSequence().firstOrNull { it.startsWith("Error") || "Exception" in it }
     }
 
-    override fun hasContent(displayId: Int): Int = if (!displays.containsKey(displayId)) -1 else try {
-        val atm = Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null)!!
-        val tasks = atm.javaClass
-            .getMethod("getAllRootTaskInfosOnDisplay", Int::class.javaPrimitiveType)
-            .invoke(atm, displayId) as List<*>
-        val used = tasks.any { task ->
-            Class.forName("android.app.TaskInfo").getField("topActivity").get(task) != null
+    override fun hasContent(displayId: Int): Int {
+        if (!displays.containsKey(displayId)) return -1
+        return try {
+            val atm = Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null)!!
+            val method = if (Build.VERSION.SDK_INT >= 31) {
+                atm.javaClass.getMethod("getAllRootTaskInfosOnDisplay", Int::class.javaPrimitiveType)
+            } else {
+                // Android 10 (API 29) & 11 (API 30) used StackInfo.
+                atm.javaClass.getMethod("getAllStackInfosOnDisplay", Int::class.javaPrimitiveType)
+            }
+            val items = method.invoke(atm, displayId) as? List<*> ?: return -1
+            val infoClass = Class.forName(
+                if (Build.VERSION.SDK_INT >= 31) "android.app.TaskInfo" else "android.app.ActivityManager\$StackInfo",
+            )
+            val topField = infoClass.getField("topActivity")
+            val used = items.any { it != null && topField.get(it) != null }
+            if (used) 1 else 0
+        } catch (e: Exception) {
+            Log.w(TAG, "hasContent", e)
+            -1
         }
-        if (used) 1 else 0
-    } catch (e: Exception) {
-        Log.w(TAG, "hasContent", e)
-        -1
     }
 
     override fun touch(displayId: Int, action: Int, x: Float, y: Float, downTime: Long) {
@@ -171,8 +187,9 @@ class ShellService(base: Context) : IShellService.Stub() {
         }
     }
 
-    /** Show the keyboard in the app's own window, not on the phone's main display. */
+    /** Show the keyboard in the app's own window on Android 11+ (not supported on API 29). */
     private fun useLocalKeyboard(displayId: Int) {
+        if (Build.VERSION.SDK_INT < 30) return
         try {
             val wm = service("window", "android.view.IWindowManager")
             wm.javaClass
@@ -190,11 +207,14 @@ class ShellService(base: Context) : IShellService.Stub() {
             .getMethod("asInterface", IBinder::class.java).invoke(null, binder)!!
     }
 
-    /** System services require the package name to match the calling uid; for shell that is com.android.shell. */
-    private class ShellContext(base: Context) : ContextWrapper(base) {
+    private open class ShellContextBase(base: Context) : ContextWrapper(base) {
         override fun getPackageName() = SHELL
         override fun getOpPackageName() = SHELL
         override fun getApplicationContext(): Context = this
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private class ShellContext31(base: Context) : ShellContextBase(base) {
         override fun getAttributionSource(): AttributionSource =
             AttributionSource.Builder(Process.myUid()).setPackageName(SHELL).build()
     }
@@ -205,14 +225,17 @@ class ShellService(base: Context) : IShellService.Stub() {
         const val APP_FPS = 30f
         val COMPONENT = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+/[A-Za-z0-9_.$]+")
 
-        const val DISPLAY_FLAGS =
-            (1 shl 0) or // PUBLIC
-                (1 shl 1) or // PRESENTATION
-                (1 shl 3) or // OWN_CONTENT_ONLY
-                (1 shl 6) or // SUPPORTS_TOUCH
-                (1 shl 8) or // DESTROY_CONTENT_ON_REMOVAL: apps must not jump to the main display on exit
-                (1 shl 10) or // TRUSTED
-                (1 shl 13) or // TOUCH_FEEDBACK_DISABLED
-                (1 shl 14) // OWN_FOCUS (Android 14+)
+        fun displayFlags(): Int {
+            var flags =
+                (1 shl 0) or // PUBLIC
+                    (1 shl 1) or // PRESENTATION
+                    (1 shl 3) or // OWN_CONTENT_ONLY
+                    (1 shl 6) or // SUPPORTS_TOUCH
+                    (1 shl 8) // DESTROY_CONTENT_ON_REMOVAL
+            if (Build.VERSION.SDK_INT >= 30) flags = flags or (1 shl 10) // TRUSTED
+            if (Build.VERSION.SDK_INT >= 33) flags = flags or (1 shl 13) // TOUCH_FEEDBACK_DISABLED
+            if (Build.VERSION.SDK_INT >= 34) flags = flags or (1 shl 14) // OWN_FOCUS
+            return flags
+        }
     }
 }

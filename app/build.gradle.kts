@@ -15,11 +15,11 @@ android {
 
     defaultConfig {
         applicationId = "dev.kurucan.vision"
-        minSdk = 33 // Reliable virtual displays with shell privileges arrived in Android 13.
+        minSdk = 29 // Android 10 / EMUI 12 (Huawei Mate 10).
         targetSdk = 35
-        versionCode = 25
-        versionName = "1.24"
-        // x86_64 is for emulator testing only; the release build ships just the phone ABI.
+        versionCode = 26
+        versionName = "1.25-mate10-r323"
+        // Release build ships arm64-v8a (Kirin 970).
         ndk { abiFilters += listOf("arm64-v8a") }
     }
     signingConfigs {
@@ -40,7 +40,6 @@ android {
         }
     }
     buildFeatures { aidl = true; buildConfig = true }
-    androidResources { noCompress += "task" }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -53,13 +52,6 @@ dependencies {
     implementation("androidx.camera:camera-core:$camerax")
     implementation("androidx.camera:camera-camera2:$camerax")
     implementation("androidx.camera:camera-lifecycle:$camerax")
-    implementation("com.google.mediapipe:tasks-vision:1.5.0") {
-        // Background components meant for model downloads, unused here (the model is bundled):
-        // keep them from adding startup permissions and scheduled jobs.
-        exclude(group = "androidx.work")
-        exclude(group = "com.google.android.play")
-    }
-    implementation("com.google.ar:core:1.58.0")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
     testImplementation("junit:junit:4.13.2")
